@@ -247,7 +247,7 @@ ipa: build
 	@echo "📦 Building $(PROBE_APP)..."
 	xcodebuild build \
 		-project $(PROJECT) \
-		-target $(PROBE_TARGET) \
+		-scheme $(PROBE_TARGET) \
 		-configuration Debug \
 		-sdk iphoneos \
 		-derivedDataPath $(DERIVED_DATA) \
