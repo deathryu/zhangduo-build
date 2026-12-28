@@ -30,6 +30,16 @@ struct SettingsView: View {
     /// whether the server came up, appending `status` and `address`. Without it
     /// the user is left in the runner — a blank XCTest app with nothing to show
     /// — wondering whether anything happened.
+    /// "1.0.1 (2)" — marketing version plus build number. The build number moves
+    /// on every ship, so two IPAs of the same marketing version are still
+    /// distinguishable from inside the app — and from /whoami, which reports the
+    /// same pair as app_version.
+    static var appVersionText: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(short) (\(build))"
+    }
+
     private static let runnerURL = URL(string: "zhangduo://start?callback=zhangduo-app://started")!
 
     /// Fallback for stopping when this app is not paired with the runner: the
@@ -658,15 +668,6 @@ private struct LabeledRow: View {
 enum DeviceInfo {
     /// e.g. "iPhone17,2". `UIDevice.model` only ever says "iPhone", which
     /// doesn't distinguish the hardware people actually care about here.
-    /// "1.0.1 (2)" — marketing version plus build number. The build number
-    /// moves on every ship so two IPAs of the same marketing version are still
-    /// distinguishable from inside the app.
-    static var appVersionText: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-        return "\(short) (\(build))"
-    }
-
     static var modelIdentifier: String {
         // On the simulator `utsname.machine` reports the *host* architecture
         // ("arm64"), not a device model — the real identifier is passed in the
