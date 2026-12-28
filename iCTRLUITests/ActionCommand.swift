@@ -48,6 +48,9 @@ struct ActionCommand {
     var enhanced: Bool?
     var source: String?
     var settleTimeout: Double?
+    // host-side device controls (zhangduo additions: brightness / idle timer)
+    var brightness: Double?
+    var idleDisabled: Bool?
 
     init(method: String, params: [String: JSONValue]?) {
         self.name = method
@@ -86,6 +89,8 @@ struct ActionCommand {
         self.enhanced = params?["enhanced"]?.boolValue
         self.source = params?["source"]?.stringValue
         self.settleTimeout = params?["settle_timeout"]?.doubleValue
+        self.brightness = params?["brightness"]?.doubleValue
+        self.idleDisabled = params?["disabled"]?.boolValue
 
         self.maxDepth = params?["max_depth"]?.intValue
         self.maxElements = params?["max_elements"]?.intValue

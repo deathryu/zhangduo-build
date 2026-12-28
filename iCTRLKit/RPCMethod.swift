@@ -354,6 +354,35 @@ struct RPCMethodRegistry {
             ],
             returns: "{message}"
         ),
+        // MARK: zhangduo additions — device controls driven from the host console
+        RPCMethodDef(
+            name: "set_brightness",
+            description: "Set the panel backlight (system-wide). The value is 0...1 and the write persists while another app is in front, which is what a dim-then-automate flow needs. Below the hardware floor iOS saturates to a lower value: compare the returned read-back against `previous`, not against the value you asked for.",
+            params: [
+                RPCParamDef(name: "brightness", type: "number", required: true, description: "Target backlight, 0...1"),
+            ],
+            returns: "{brightness, requested, previous, read_back_matches_request, note}"
+        ),
+        RPCMethodDef(
+            name: "get_brightness",
+            description: "Read the current backlight level (0...1).",
+            params: [],
+            returns: "{brightness}"
+        ),
+        RPCMethodDef(
+            name: "set_idle_timer",
+            description: "Set the keep-awake flag for the runner process. The runner is never the foreground app during a run, so this does NOT stop the device from auto-locking; the response says so in `foreground_effective` and `note`. Keep-awake that actually holds must be set in the foreground host app.",
+            params: [
+                RPCParamDef(name: "disabled", type: "boolean", required: true, description: "true = keep this process's display awake"),
+            ],
+            returns: "{is_idle_timer_disabled, requested, process, foreground_effective, note}"
+        ),
+        RPCMethodDef(
+            name: "pasteboard_get",
+            description: "Read the general pasteboard inside the runner process. iOS may show its own paste-permission prompt, and the runner cannot dismiss it, so a denial surfaces as has_strings=false rather than an error.",
+            params: [],
+            returns: "{text, length, has_strings, change_count, note?}"
+        ),
     ]
 
     static func generateJSONSchema() -> [[String: Any]] {

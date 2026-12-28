@@ -1,0 +1,208 @@
+import Foundation
+
+/// The wire contract between the console (this app) and the runner process.
+///
+/// The strings here are not invented: every name below is what the runner's
+/// `GET /schema` advertises and what M0 verification already exercised
+/// (`device_info`, `page_source`, `tap`, `home`, `screenshot`) plus the M1
+/// additions (`set_brightness`, `get_brightness`, `set_idle_timer`,
+/// `pasteboard_get`). Keeping them in one place means a typo shows up as a
+/// compile error instead of a `-32601 Method does not exist` at runtime.
+enum ZD {
+    enum Method {
+        static let deviceInfo = "device_info"
+        static let pageSource = "page_source"
+        static let tap = "tap"
+        static let home = "home"
+        static let screenshot = "screenshot"
+        static let setBrightness = "set_brightness"
+        static let getBrightness = "get_brightness"
+        static let setIdleTimer = "set_idle_timer"
+        static let pasteboardGet = "pasteboard_get"
+    }
+
+    enum Param {
+        static let brightness = "brightness"
+        static let disabled = "disabled"
+        static let x = "x"
+        static let y = "y"
+        static let maxDepth = "max_depth"
+        static let maxElements = "max_elements"
+    }
+
+    /// Where a capability was actually served from. The console prefers the
+    /// host process for anything the host can do itself (it is the app in
+    /// front, and M0 proved both brightness and keep-awake work there); the
+    /// runner is the backend for everything that needs XCTest.
+    enum Backend: String {
+        case host = "宿主 App"
+        case runner = "Runner RPC"
+    }
+
+    struct Outcome {
+        var ok: Bool
+        var backend: Backend
+        var summary: String
+        var detail: [String: Any] = [:]
+
+        /// Named `pass`/`fail` rather than `ok`/`failed`: the struct already has
+        /// an `ok` property and a same-named static factory invites ambiguity at
+        /// every call site.
+        static func pass(_ summary: String, backend: Backend, detail: [String: Any] = [:]) -> Outcome {
+            Outcome(ok: true, backend: backend, summary: summary, detail: detail)
+        }
+
+        static func fail(_ summary: String, backend: Backend, detail: [String: Any] = [:]) -> Outcome {
+            Outcome(ok: false, backend: backend, summary: summary, detail: detail)
+        }
+    }
+
+    /// Human-readable form of a runner call failure. The runner's own messages
+    /// are already written for a reader ("tokens are preserved so no re-auth is
+    /// needed"), so they are passed through rather than re-worded.
+    static func describe(_ error: Error) -> String {
+        if let failure = error as? RunnerClient.Failure {
+            switch failure {
+            case .notRunning:
+                return "Runner 未运行：先在设置页点「启动 Runner」（端口 8210），再试。"
+            case .notPaired:
+                return "尚未配对：点「配对」后手机会弹授权请求，长按允许。"
+            case .keyRejected:
+                return "凭证被拒绝：Runner 重启后旧 key 失效，重新配对即可。"
+            case .pairDenied:
+                return "配对被拒绝：手机上点了拒绝。"
+            case let .pairUnavailable(retryAfter, busy):
+                return busy
+                    ? "Runner 忙（另一次配对进行中），约 \(Int(retryAfter)) 秒后重试。"
+                    : "配对暂不可用，约 \(Int(retryAfter)) 秒后重试。"
+            case .server(let message):
+                return "Runner 返回错误：\(message)"
+            }
+        }
+        return error.localizedDescription
+    }
+}
+
+// MARK: - Reading loosely-typed runner replies
+
+extension Dictionary where Key == String, Value == Any {
+    func zdDouble(_ key: String) -> Double? {
+        if let v = self[key] as? Double { return v }
+        if let v = self[key] as? Int { return Double(v) }
+        if let v = self[key] as? NSNumber { return v.doubleValue }
+        return nil
+    }
+
+    func zdString(_ key: String) -> String? {
+        self[key] as? String
+    }
+
+    func zdInt(_ key: String) -> Int? {
+        if let v = self[key] as? Int { return v }
+        if let v = self[key] as? Double { return Int(v) }
+        if let v = self[key] as? NSNumber { return v.intValue }
+        return nil
+    }
+
+    func zdBool(_ key: String) -> Bool? {
+        self[key] as? Bool
+    }
+}
+
+/// Minimal search over `page_source` replies.
+///
+/// The tree shape is the runner's business and has changed before (elements
+/// under `elements`, `tree`, or nested `children`), so nothing here assumes a
+/// fixed layout: walk every dictionary/array once and take the first node whose
+/// label/name/value matches, then read its coordinates whatever key they use.
+enum ZDTree {
+    struct Hit {
+        var label: String
+        var x: Double
+        var y: Double
+        var source: [String: Any]
+    }
+
+    static func firstNode(label wanted: String, in value: Any) -> Hit? {
+        let needle = wanted.lowercased()
+        return walk(value, needle: needle, depth: 0)
+    }
+
+    static func countNodes(in value: Any) -> Int {
+        count(value, depth: 0)
+    }
+
+    private static func walk(_ value: Any, needle: String, depth: Int) -> Hit? {
+        guard depth < 64 else { return nil }
+
+        if let dict = value as? [String: Any] {
+            let label = (dict.zdString("label")
+                         ?? dict.zdString("name")
+                         ?? dict.zdString("text")
+                         ?? dict.zdString("value")
+                         ?? "")
+            if !label.isEmpty, label.lowercased().contains(needle), let point = point(of: dict) {
+                return Hit(label: label, x: point.0, y: point.1, source: dict)
+            }
+            for key in dict.keys.sorted() {
+                if let child = dict[key], let found = walk(child, needle: needle, depth: depth + 1) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        if let array = value as? [Any] {
+            for item in array {
+                if let found = walk(item, needle: needle, depth: depth + 1) { return found }
+            }
+        }
+        return nil
+    }
+
+    /// Coordinates as the runner reports them: `frame`/`rect` as {x,y,width,height},
+    /// or flat `x`/`y` (centres), or `center`/`centre` as {x,y}.
+    private static func point(of dict: [String: Any]) -> (Double, Double)? {
+        for key in ["frame", "rect", "bounds"] {
+            if let box = dict[key] as? [String: Any],
+               let x = box.zdDouble("x"), let y = box.zdDouble("y") {
+                let w = box.zdDouble("width") ?? box.zdDouble("w") ?? 0
+                let h = box.zdDouble("height") ?? box.zdDouble("h") ?? 0
+                return (x + w / 2, y + h / 2)
+            }
+        }
+        for key in ["center", "centre", "point"] {
+            if let box = dict[key] as? [String: Any],
+               let x = box.zdDouble("x"), let y = box.zdDouble("y") {
+                return (x, y)
+            }
+        }
+        if let x = dict.zdDouble("x"), let y = dict.zdDouble("y") {
+            if dict.zdDouble("frame_x") != nil { return (x, y) }
+            // Flat x/y on a node that also carries a size: treat as origin.
+            if let w = dict.zdDouble("width") ?? dict.zdDouble("w"),
+               let h = dict.zdDouble("height") ?? dict.zdDouble("h") {
+                return (x + w / 2, y + h / 2)
+            }
+            return (x, y)
+        }
+        return nil
+    }
+
+    private static func count(_ value: Any, depth: Int) -> Int {
+        guard depth < 64 else { return 0 }
+        if let dict = value as? [String: Any] {
+            var total = 1
+            for key in dict.keys {
+                if let child = dict[key] {
+                    total += count(child, depth: depth + 1)
+                }
+            }
+            return total
+        }
+        if let array = value as? [Any] {
+            return array.reduce(0) { $0 + count($1, depth: depth + 1) }
+        }
+        return 0
+    }
+}

@@ -23,6 +23,16 @@ struct MainView: View {
             .navigationTitle("iCTRL")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                // M1: the console is the primary surface now — brightness, keep-awake
+                // and the end-to-end run live there; settings keeps the channel
+                // plumbing (DDI, loopback, runner launch).
+                ToolbarItem(placement: .navigationBarLeading) {
+                    NavigationLink {
+                        ConsoleView()
+                    } label: {
+                        Image(systemName: "gauge.with.dots.needle.bottom.50percent")
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     NavigationLink {
                         SettingsView()

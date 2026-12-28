@@ -1652,6 +1652,14 @@ class ActionHandler {
             return drag(cmd)
         case "wait":
             return wait(cmd)
+        case "set_brightness":
+            return setBrightness(cmd)
+        case "get_brightness":
+            return getBrightness()
+        case "set_idle_timer":
+            return setIdleTimer(cmd)
+        case "pasteboard_get":
+            return pasteboardGet()
         default:
             return (nil, Self.unknownMethodError(method))
         }
@@ -1667,6 +1675,7 @@ class ActionHandler {
         "screenshot", "scroll", "scroll_to", "scroll_to_element", "search_app",
         "search_apps", "snapshot_bench", "swipe", "tap", "tap_element",
         "screen_text", "ocr", "terminate_app", "type", "ui_tree", "unlock", "view_tree", "wait",
+        "set_brightness", "get_brightness", "set_idle_timer", "pasteboard_get",
     ]
 
     /// Unknown method → name the closest matches and point at /schema, so a caller
@@ -3136,6 +3145,104 @@ class ActionHandler {
     }
 
     // MARK: - Device Buttons
+
+    // MARK: - Device controls (zhangduo addition: brightness / idle timer / pasteboard)
+
+    /// Run a UIKit touch on the main thread, whichever thread the RPC arrived on.
+    private func onMain<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread { return body() }
+        return DispatchQueue.main.sync(execute: body)
+    }
+
+    /// Set the panel backlight.
+    ///
+    /// `UIScreen.brightness` is system-wide, so a write from the runner persists
+    /// while some other app is in front — that is the point: the host console
+    /// dims the screen and then hands the device to automation. Below the
+    /// hardware floor iOS saturates to a lower value than requested, so the
+    /// read-back is returned and callers must judge the effect against the
+    /// previous value, not against the value they asked for.
+    private func setBrightness(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        guard let want = cmd.brightness else {
+            return (nil, JSONRPCError(code: -32602,
+                                      message: "set_brightness requires brightness (0...1)",
+                                      data: nil))
+        }
+        guard want >= 0, want <= 1 else {
+            return (nil, JSONRPCError(code: -32602,
+                                      message: "brightness must be within 0...1 (got \(want))",
+                                      data: nil))
+        }
+        let (before, after) = onMain { () -> (Double, Double) in
+            let screen = UIScreen.main
+            let was = Double(screen.brightness)
+            screen.brightness = CGFloat(want)
+            return (was, Double(screen.brightness))
+        }
+        // The panel ramps over a few frames; give it a beat before reporting.
+        usleep(150_000)
+        let settled = onMain { Double(UIScreen.main.brightness) }
+        return ([
+            "brightness": .double((settled * 1000).rounded() / 1000),
+            "requested": .double(want),
+            "previous": .double((before * 1000).rounded() / 1000),
+            "read_back_matches_request": .bool(abs(settled - want) <= 0.02),
+            "note": .string(before == after
+                            ? "Value written; read-back equals the previous value, which is what iOS does at the panel floor."
+                            : "System-wide backlight change; it holds while another app is in front."),
+        ], nil)
+    }
+
+    private func getBrightness() -> ([String: JSONValue]?, JSONRPCError?) {
+        let v = onMain { Double(UIScreen.main.brightness) }
+        return (["brightness": .double((v * 1000).rounded() / 1000)], nil)
+    }
+
+    /// Keep-awake flag for THIS process only.
+    ///
+    /// The runner is never the foreground app during a run, so this cannot stop
+    /// the device from locking — the honest answer is reported as such rather
+    /// than a success the caller would rely on.
+    private func setIdleTimer(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        guard let on = cmd.idleDisabled else {
+            return (nil, JSONRPCError(code: -32602,
+                                      message: "set_idle_timer requires disabled (true/false)",
+                                      data: nil))
+        }
+        let applied = onMain { () -> Bool in
+            UIApplication.shared.isIdleTimerDisabled = on
+            return UIApplication.shared.isIdleTimerDisabled
+        }
+        return ([
+            "is_idle_timer_disabled": .bool(applied),
+            "requested": .bool(on),
+            "process": .string("zhangduoUITests runner"),
+            "foreground_effective": .bool(false),
+            "note": .string("Only this (background) process is affected, so the device can still auto-lock. "
+                            + "Set isIdleTimerDisabled in the foreground host app (掌舵) instead — that is the "
+                            + "path verified in M0/A3."),
+        ], nil)
+    }
+
+    /// Read the general pasteboard. Returns the string, or an empty one with
+    /// has_strings=false when there is no plain text on the board.
+    private func pasteboardGet() -> ([String: JSONValue]?, JSONRPCError?) {
+        let (text, changes, hasStrings) = onMain { () -> (String?, Int, Bool) in
+            let board = UIPasteboard.general
+            return (board.string, board.changeCount, board.hasStrings)
+        }
+        let value = text ?? ""
+        var out: [String: JSONValue] = [
+            "has_strings": .bool(hasStrings),
+            "change_count": .int(changes),
+            "length": .int(value.count),
+            "text": .string(value),
+        ]
+        if text == nil {
+            out["note"] = .string("No plain-text string on the general pasteboard.")
+        }
+        return (out, nil)
+    }
 
     private func pressHome() -> ([String: JSONValue]?, JSONRPCError?) {
         // Which app we are leaving.

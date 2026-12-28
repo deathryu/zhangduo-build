@@ -1,0 +1,308 @@
+import SwiftUI
+
+/// The console: the panels M1 asked for, plus the one-button end-to-end run.
+///
+/// Layout follows where each control actually lives, not the menu order:
+/// brightness and keep-awake are host-side (A1/A3), so they act immediately on
+/// this app; everything that needs XCTest goes through the runner and therefore
+/// needs a paired client first. The section headers say which is which so a
+/// greyed-out button is never a mystery.
+struct ConsoleView: View {
+    @AppStorage("runnerPort") private var runnerPort: Int = 8210
+
+    @StateObject private var caps = DeviceCapabilities()
+    @StateObject private var flow = ConsoleFlow()
+    @StateObject private var status = RunnerStatus(port: 8210)
+
+    @State private var client: RunnerClient?
+    @State private var paired = false
+    @State private var busy = false
+    @State private var banner: String?
+    @State private var clipboardText: String?
+
+    var body: some View {
+        Form {
+            if let bannerText = banner {
+                Section {
+                    Text(bannerText)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            runnerSection
+            brightnessSection
+            awakeSection
+            clipboardSection
+            flowSection
+        }
+        .navigationTitle("掌舵控制台")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear(perform: activate)
+        .onDisappear(perform: deactivate)
+    }
+
+    // MARK: - Runner
+
+    private var runnerSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(status.isRunning ? Color.green : Color.orange)
+                    .frame(width: 8, height: 8)
+                Text(runnerStateText)
+                    .font(.footnote)
+                Spacer()
+                Button(paired ? "已配对" : "配对") {
+                    Task { await pair() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy || paired)
+            }
+
+            HStack {
+                Text("端口")
+                    .font(.footnote)
+                Spacer()
+                Text("127.0.0.1:\(runnerPort)")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
+
+            if paired {
+                Button("忘记凭证") {
+                    client?.forget()
+                    client = RunnerClient(port: runnerPort)
+                    paired = false
+                    banner = "本机凭证已清除，需要时重新配对。"
+                }
+                .font(.footnote)
+                .foregroundColor(.red)
+            }
+        } header: {
+            Text("Runner（自动化后端）")
+        } footer: {
+            Text("配对由 Runner 发出通知，长按允许即完成；凭证存 Keychain，只在本机使用。")
+        }
+    }
+
+    private var runnerStateText: String {
+        switch status.state {
+        case .unknown:
+            return "状态未知，正在探测"
+        case .checking:
+            return "探测中"
+        case .running(let info):
+            var bits = ["运行中"]
+            if let version = info.serverVersion { bits.append("v\(version)") }
+            if let count = info.methodCount { bits.append("\(count) 个方法") }
+            return bits.joined(separator: " · ")
+        case .stopped:
+            return "未运行（先在设置页「启动 Runner」）"
+        }
+    }
+
+    // MARK: - Brightness
+
+    private var brightnessSection: some View {
+        Section {
+            HStack {
+                Text("当前亮度")
+                Spacer()
+                Text(DeviceCapabilities.fmt(caps.brightness))
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+            }
+
+            Slider(
+                value: Binding(
+                    get: { caps.brightness },
+                    set: { value in _ = caps.setBrightness(value, softwareDimming: false) }
+                ),
+                in: 0...1
+            )
+
+            HStack(spacing: 8) {
+                ForEach([0.0, 0.05, 0.3, 0.6, 1.0], id: \.self) { value in
+                    Button(DeviceCapabilities.fmt(value)) {
+                        _ = caps.setBrightness(value)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Button("记下当前亮度并压到最暗") {
+                _ = caps.setBrightness(0.05)
+            }
+            .buttonStyle(.borderedProminent)
+
+            Button("恢复到运行前亮度") {
+                _ = caps.restoreBrightness()
+            }
+        } header: {
+            Text("亮度 · 本机执行")
+        } footer: {
+            Text("写的是系统亮度，切到别的 App 也保持；低于面板下限会饱和到 0，回读与请求不一致属正常（A1 结论）。")
+        }
+    }
+
+    // MARK: - Keep awake / overlay
+
+    private var awakeSection: some View {
+        Section {
+            Toggle(
+                "阻止自动锁屏",
+                isOn: Binding(
+                    get: { caps.keepAwake },
+                    set: { value in _ = caps.setKeepAwake(value) }
+                )
+            )
+
+            HStack {
+                Text("自绘遮罩")
+                Spacer()
+                Text(DeviceCapabilities.fmt(caps.overlayAlpha))
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+            }
+
+            Slider(
+                value: Binding(
+                    get: { caps.overlayAlpha },
+                    set: { value in _ = caps.setOverlay(alpha: value) }
+                ),
+                in: 0...0.8
+            )
+
+            Button("关闭遮罩") {
+                _ = caps.setOverlay(alpha: 0)
+            }
+            .disabled(caps.overlayAlpha == 0)
+        } header: {
+            Text("常亮与遮罩 · 本机执行")
+        } footer: {
+            Text("常亮只在本 App 前台期间生效。遮罩是本 App 自绘的黑色窗口，点按可穿透；XCUITest 自己那条「Automation Running」横条在系统层，盖不住。")
+        }
+    }
+
+    // MARK: - Pasteboard
+
+    private var clipboardSection: some View {
+        Section {
+            Button("读取本机剪贴板") {
+                let result = caps.readPasteboard()
+                clipboardText = result.text
+                banner = result.note
+            }
+            if let text = clipboardText, !text.isEmpty {
+                Text(text)
+                    .font(.footnote)
+                    .lineLimit(4)
+            }
+        } header: {
+            Text("剪贴板")
+        } footer: {
+            Text("从本进程读，iOS 可能弹一次「允许粘贴」；Runner 侧同名能力留给通道 A。")
+        }
+    }
+
+    // MARK: - End-to-end
+
+    private var flowSection: some View {
+        Section {
+            HStack {
+                Text("目标标签")
+                Spacer()
+                TextField("设置", text: $flow.targetLabel)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 160)
+            }
+
+            HStack {
+                Text("压暗到")
+                Slider(value: $flow.dimLevel, in: 0...1)
+                Text(DeviceCapabilities.fmt(flow.dimLevel))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
+
+            Button {
+                Task { await runFlow() }
+            } label: {
+                HStack(spacing: 8) {
+                    if flow.running {
+                        ProgressView()
+                    }
+                    Text(flow.running ? "运行中…" : "跑一遍端到端")
+                }
+            }
+            .disabled(flow.running || !paired)
+
+            if !flow.steps.isEmpty {
+                ForEach(flow.steps) { step in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: step.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .foregroundColor(step.ok ? .green : .red)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(step.phase.rawValue) · \(step.backend.rawValue) · \(step.ms) ms")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Text(step.detail)
+                                .font(.footnote)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("端到端 · \(flow.summary)")
+        } footer: {
+            Text("压暗 → 读屏 → 定位 → 点击 → 常亮 → 恢复。恢复步无条件执行，中途失败也会把亮度与常亮还原。")
+        }
+    }
+
+    // MARK: - Actions
+
+    private func activate() {
+        status.startPolling(every: 3)
+        caps.refresh()
+        let existing = RunnerClient(port: runnerPort)
+        client = existing
+        paired = existing.isPaired
+    }
+
+    private func deactivate() {
+        status.stopPolling()
+        _ = caps.setOverlay(alpha: 0)
+        caps.tearDownOverlay()
+    }
+
+    private func pair() async {
+        busy = true
+        defer { busy = false }
+
+        let candidate = RunnerClient(port: runnerPort)
+        do {
+            try await candidate.pair()
+            client = candidate
+            paired = true
+            banner = "配对完成。手机上那条通知就是这次授权，凭证已存 Keychain。"
+        } catch {
+            banner = ZD.describe(error)
+        }
+    }
+
+    private func runFlow() async {
+        guard let current = client else {
+            banner = "先配对，再跑流程。"
+            return
+        }
+        // The run starts from the home screen: page_source reads the frontmost
+        // app's tree, and the default target (the Settings icon) only exists there.
+        await flow.run(client: current, caps: caps)
+        if let error = flow.lastError {
+            banner = error
+        } else {
+            banner = "端到端跑完：\(flow.summary)。"
+        }
+    }
+}
