@@ -1,0 +1,140 @@
+name: Build Unsigned IPA
+
+# Added for this private build fork (掌舵 / zhangduo). Upstream ships no CI
+# workflow, so this file is a local addition, not upstream work.
+#
+# Purpose: produce unsigned / ad-hoc-signed IPAs on a GitHub-hosted macOS runner
+# so the build never needs a local Mac or an Apple account. The install side
+# re-signs (SideStore / Scripts/sign-ipa.sh).
+#
+#   zhangduo.ipa                -> 掌舵 主程序 (settings & control UI)
+#   zhangduoUITests-Runner.ipa  -> XCTest automation engine (the real capability)
+#   BrightnessProbe.ipa         -> A1-full / A3-full 探针 (fork addition)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned IPAs
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain snapshot
+        run: |
+          set -x
+          sw_vers
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+          echo "iphoneos SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          xcodebuild -showsdks || true
+          xcodebuild -version -sdk iphoneos ProductBuildVersion 2>/dev/null || true
+
+      - name: Select Xcode
+        # Defaults to the runner's xcode-select. Set repo variable XCODE_APP
+        # (e.g. /Applications/Xcode_27.0.app) to pin a specific toolchain.
+        run: |
+          set -euo pipefail
+          if [ -n "${XCODE_APP:-}" ] && [ -d "$XCODE_APP" ]; then
+            echo "Selecting pinned Xcode: $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP"
+          else
+            echo "Using runner default: $(xcode-select -p)"
+          fi
+          xcodebuild -version
+          echo "iphoneos SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+        env:
+          XCODE_APP: ${{ vars.XCODE_APP }}
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Fetch IDevice.xcframework (~215MB release asset, not vendored)
+        run: bash Scripts/fetch-idevice.sh
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build + package (UNSIGNED=1)
+        run: make ipa UNSIGNED=1
+
+      - name: Verify bundle identifiers inside the IPAs
+        # The whole point of the rename: these three ids must NOT collide with
+        # the upstream iCTRL (com.openminis.ictrl*) already installed on the
+        # phone. Fail the build instead of shipping a colliding package.
+        run: |
+          python3 - <<'PY'
+          import zipfile, plistlib, sys
+          expect = {
+              "zhangduo.ipa": "com.deathryu.zhangduo",
+              "zhangduoUITests-Runner.ipa": "com.deathryu.zhangduo.uitests.xctrunner",
+              "BrightnessProbe.ipa": "com.deathryu.zhangduo.probe",
+          }
+          bad = []
+          for ipa, want in expect.items():
+              with zipfile.ZipFile(ipa) as z:
+                  names = [n for n in z.namelist()
+                           if n.count("/") == 2 and n.endswith(".app/Info.plist")]
+                  assert len(names) == 1, f"{ipa}: unexpected payloads {names}"
+                  info = plistlib.loads(z.read(names[0]))
+                  plist = names[0]
+              got = info.get("CFBundleIdentifier")
+              disp = info.get("CFBundleDisplayName") or info.get("CFBundleName")
+              schemes = [s for t in info.get("CFBundleURLTypes", [])
+                         for s in t.get("CFBundleURLSchemes", [])]
+              print(f"{ipa}: {plist}")
+              print(f"  id={got} display={disp} schemes={schemes} bonjour={info.get('NSBonjourServices')}")
+              if got != want:
+                  print(f"  expected {want}")
+                  bad.append(ipa)
+              if got and got.startswith("com.openminis"):
+                  print("  collides with upstream iCTRL")
+                  bad.append(ipa)
+          if bad:
+              sys.exit(f"bundle id check failed: {bad}")
+          print("bundle ids OK: no collision with com.openminis.ictrl*")
+          PY
+
+      - name: Report artifacts
+        run: |
+          set -euo pipefail
+          ls -lh release/ zhangduo.ipa zhangduoUITests-Runner.ipa BrightnessProbe.ipa
+          {
+            echo "### Unsigned IPA build (掌舵 / zhangduo)"
+            echo ""
+            echo "- Xcode: \`$(xcodebuild -version | head -1)\`"
+            echo "- iphoneos SDK: \`$(xcrun --sdk iphoneos --show-sdk-version)\`"
+            echo "- deployment target: \`$(sed -nE 's/^[[:space:]]*iOS:[[:space:]]*"?([^"]+)"?/\1/p' project.yml | head -1)\`"
+            echo ""
+            echo "| file | size | sha256 |"
+            echo "| --- | --- | --- |"
+            for f in release/*.ipa; do
+              printf '| %s | %s | `%s` |\n' "$(basename "$f")" "$(du -h "$f" | cut -f1)" "$(shasum -a 256 "$f" | cut -d" " -f1)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPAs
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhangduo-unsigned-ipa
+          path: |
+            release/*.ipa
+          if-no-files-found: error
+          retention-days: 90
