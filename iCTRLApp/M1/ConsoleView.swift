@@ -13,6 +13,7 @@ struct ConsoleView: View {
     @StateObject private var caps = DeviceCapabilities()
     @StateObject private var flow = ConsoleFlow()
     @StateObject private var status = RunnerStatus(port: 8210)
+    @StateObject private var direct = DirectPortProbe()
 
     @State private var client: RunnerClient?
     @State private var paired = false
@@ -31,6 +32,7 @@ struct ConsoleView: View {
             }
 
             runnerSection
+            channelSection
             brightnessSection
             awakeSection
             clipboardSection
@@ -99,6 +101,40 @@ struct ConsoleView: View {
             return bits.joined(separator: " · ")
         case .stopped:
             return "未运行（先在设置页「启动 Runner」）"
+        }
+    }
+
+    // MARK: - Channel A (49152 direct)
+
+    private var channelSection: some View {
+        Section {
+            HStack {
+                Text("判定")
+                Spacer()
+                Text(direct.verdict.label)
+                    .font(.footnote)
+                    .foregroundColor(direct.verdict == .untested ? .secondary : .primary)
+            }
+
+            Button {
+                Task { await direct.run() }
+            } label: {
+                HStack(spacing: 8) {
+                    if direct.running { ProgressView() }
+                    Text(direct.running ? "探测中…" : "测 127.0.0.1:49152")
+                }
+            }
+            .disabled(direct.running)
+
+            ForEach(direct.lines, id: \.self) { line in
+                Text(line)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        } header: {
+            Text("通道 A · 49152 直连")
+        } footer: {
+            Text("只证明端口是否在听、iOS 放不放行回环；RSD 握手属于 M2，不在这里假装测过。隧道地址那一行是对照，两条路都不通才说明服务没起。")
         }
     }
 
