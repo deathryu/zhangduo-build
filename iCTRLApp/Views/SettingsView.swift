@@ -30,7 +30,7 @@ struct SettingsView: View {
     /// whether the server came up, appending `status` and `address`. Without it
     /// the user is left in the runner — a blank XCTest app with nothing to show
     /// — wondering whether anything happened.
-    /// "1.0.1 (2)" — marketing version plus build number. The build number moves
+    /// e.g. "1.0.2 (3)" — marketing version plus build number. The build number moves
     /// on every ship, so two IPAs of the same marketing version are still
     /// distinguishable from inside the app — and from /whoami, which reports the
     /// same pair as app_version.
@@ -61,6 +61,18 @@ struct SettingsView: View {
 
     var body: some View {
         List {
+            // The gauge on the home screen reaches the console, but this page is
+            // where anyone hunting for brightness / 49152 already looks -- and it
+            // is what the app used to open on. A direct row costs one line.
+            Section {
+                NavigationLink {
+                    ConsoleView()
+                } label: {
+                    Label("掌舵控制台", systemImage: "gauge.with.dots.needle.bottom.50percent")
+                }
+            } header: {
+                Text("控制台")
+            }
             requirementsSection
 
             // Fallback only. The in-app mount above does the same job without

@@ -43,10 +43,6 @@ struct MainView: View {
                 }
             }
         }
-        .sheet(item: $appState.pendingAuthRequest) { request in
-            AuthRequestView(request: request)
-                .environmentObject(appState)
-        }
     }
 }
 

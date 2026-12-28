@@ -24,12 +24,13 @@ struct iCTRLApp: App {
 
     var body: some Scene {
         WindowGroup {
-            NavigationStack {
-                SettingsView()
-                    .environmentObject(appState)
-            }
-            .environmentObject(appState)
-            .environmentObject(runnerAdmin)
+            // MainView owns the NavigationStack: title 掌舵, gauge (console) on
+            // the left, gear (settings) on the right. Opening on SettingsView --
+            // the upstream layout -- left the console unreachable: a root view has
+            // no back button and no toolbar of its own.
+            MainView()
+                .environmentObject(appState)
+                .environmentObject(runnerAdmin)
             .sheet(item: $appState.pendingAuthRequest) { request in
                 AuthRequestView(request: request)
                     .environmentObject(appState)
