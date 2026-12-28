@@ -100,43 +100,72 @@ enum LoopbackKind: String, CaseIterable, Identifiable {
 
 // MARK: - Settings
 
-/// Which provider is active, plus the experimental direct-loopback switch.
-enum LoopbackSettings {
-
-    static let providerKey = "loopbackProvider"
-    /// Hidden switch: skip the tunnel app entirely and dial 127.0.0.1:49152.
-    static let directProbeKey = "directLoopbackProbe"
+/// Addresses, defaults and the experimental switch — deliberately free of any
+/// UI dependency.
+///
+/// The DDI mount runs on its own thread, off the main actor, and reads the
+/// address there; that is why this is a separate type from `LoopbackSettings`
+/// rather than the same one. Anything that touches UIKit stays out of here.
+enum LoopbackAddress {
 
     /// Where a tunnel provider publishes the debug service. Not configurable in
     /// any of the three apps.
     static let tunnelHost = "10.7.0.1"
+    /// `remoted` — the RemotePairing service the tunnel exposes.
     static let tunnelPort: UInt16 = 49152
     /// The direct hypothesis: iOS may let the app reach its own `remoted`
     /// without any tunnel at all.
     static let directHost = "127.0.0.1"
 
+    static let directProbeKey = "directLoopbackProbe"
+
+    /// Hidden switch: skip the tunnel app entirely and dial 127.0.0.1:49152.
+    static var directProbeEnabled: Bool {
+        UserDefaults.standard.bool(forKey: directProbeKey)
+    }
+
+    static var host: String { directProbeEnabled ? directHost : tunnelHost }
+    static var addressText: String { "\(host):\(tunnelPort)" }
+
+    /// Which provider the user picked. Read here too, so error strings that are
+    /// raised off the main actor can name the app without hopping.
     static var provider: LoopbackKind {
-        get {
-            let raw = UserDefaults.standard.string(forKey: providerKey) ?? ""
-            return LoopbackKind(rawValue: raw) ?? .localDevVPN
-        }
+        let raw = UserDefaults.standard.string(forKey: LoopbackSettings.providerKey) ?? ""
+        return LoopbackKind(rawValue: raw) ?? .localDevVPN
+    }
+}
+
+// MARK: - Settings (UI)
+
+/// The same settings the screens bind to, plus the one UIKit probe.
+enum LoopbackSettings {
+
+    static let providerKey = "loopbackProvider"
+    static let directProbeKey = LoopbackAddress.directProbeKey
+
+    static let tunnelHost = LoopbackAddress.tunnelHost
+    static let tunnelPort: UInt16 = LoopbackAddress.tunnelPort
+    static let directHost = LoopbackAddress.directHost
+
+    static var provider: LoopbackKind {
+        get { LoopbackAddress.provider }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: providerKey) }
     }
 
     static var directProbe: Bool {
-        get { UserDefaults.standard.bool(forKey: directProbeKey) }
+        get { LoopbackAddress.directProbeEnabled }
         set { UserDefaults.standard.set(newValue, forKey: directProbeKey) }
     }
 
-    static var host: String { directProbe ? directHost : tunnelHost }
-    static var port: UInt16 { tunnelPort }
-    static var addressText: String { "\(host):\(port)" }
+    static var host: String { LoopbackAddress.host }
+    static var port: UInt16 { LoopbackAddress.tunnelPort }
+    static var addressText: String { LoopbackAddress.addressText }
 
     /// Whether the selected tunnel app answers its scheme probe.
     ///
-    /// Not `@MainActor`: the mount view reads this from the same synchronous
-    /// context as it read `LocalDevVPN.isInstalled` before, and `canOpenURL`
-    /// only consults the launch-services cache.
+    /// Requires the scheme in `LSApplicationQueriesSchemes` — without it iOS
+    /// answers `false` no matter what is installed.
+    @MainActor
     static var isTunnelAppInstalled: Bool {
         guard let url = URL(string: provider.scheme + "://") else { return false }
         return UIApplication.shared.canOpenURL(url)
@@ -148,7 +177,9 @@ enum LoopbackSettings {
     /// means the hypothesis is wrong on this iOS build, which the UI says in
     /// those words rather than blaming a VPN.
     static func probe(timeout: TimeInterval = 1.5) async -> LoopbackProbe {
-        await LoopbackProbeKit.probe(host: host, port: port, timeout: timeout)
+        await LoopbackProbeKit.probe(host: LoopbackAddress.host,
+                                     port: LoopbackAddress.tunnelPort,
+                                     timeout: timeout)
     }
 }
 

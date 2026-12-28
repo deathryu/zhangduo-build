@@ -47,8 +47,8 @@ enum LocalDevVPN {
     /// what the mount needs, and it tells a Local Network denial apart from
     /// "nothing there".
     static func probeTunnel(timeout: TimeInterval = 1.5) async -> TunnelProbe {
-        await LoopbackProbeKit.probe(host: DDIMounter.tunnelAddress,
-                                    port: DDIMounter.tunnelPort,
+        await LoopbackProbeKit.probe(host: LoopbackAddress.host,
+                                    port: LoopbackAddress.tunnelPort,
                                     timeout: timeout)
     }
 
