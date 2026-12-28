@@ -146,6 +146,14 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
 
 schemes:
+  # fork addition: the probe needs its own scheme so `xcodebuild -scheme BrightnessProbe`
+  # can be used together with -derivedDataPath (which -target does not allow).
+  BrightnessProbe:
+    build:
+      targets:
+        BrightnessProbe: all
+    run:
+      config: Debug
   zhangduo:
     build:
       targets:
