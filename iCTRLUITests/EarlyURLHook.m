@@ -110,7 +110,7 @@ static void earlyLog(NSString *msg) {
 }
 
 static void stashURL(NSURL *url) {
-    if (![[url.scheme lowercaseString] isEqualToString:@"ictrl"]) { return; }
+    if (![[url.scheme lowercaseString] isEqualToString:@"zhangduo"]) { return; }
     [sEarlyLock lock];
     [sEarlyURLs addObject:url];
     [sEarlyLock unlock];
