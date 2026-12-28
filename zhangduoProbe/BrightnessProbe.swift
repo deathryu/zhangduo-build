@@ -33,6 +33,7 @@ final class Probe: ObservableObject {
     @Published var useDimming = true
     @Published var a1Report = ""
     @Published var liveBrightness: Double = -1
+    @Published var initialBrightness: Double = -1
 
     // A3
     @Published var keepAwake = false
@@ -66,6 +67,12 @@ final class Probe: ObservableObject {
 
     // MARK: 写亮度（与方案中 set_brightness + set_software_dimming 同一组 API）
 
+    func recordInitial() {
+        guard let s = screen else { note("拿不到 UIScreen"); return }
+        initialBrightness = Double(s.brightness)
+        note("初始亮度 initial=\(String(format: "%.3f", initialBrightness))")
+    }
+
     func applyTarget() {
         guard let s = screen else { note("拿不到 UIScreen"); return }
         s.wantsSoftwareDimming = useDimming
@@ -91,6 +98,7 @@ final class Probe: ObservableObject {
         try? FileManager.default.removeItem(at: csvURL)
         a1Running = true
 
+        recordInitial()
         applyTarget()
 
         // 让 App 在后台还能跑 30 秒
@@ -106,22 +114,11 @@ final class Probe: ObservableObject {
         }
         if let t = a1Timer { RunLoop.main.add(t, forMode: .common) }
 
-        // 2 秒后自动尝试拉起 Fish Pocket，失败就提示手动切
+        // 不再尝试用 scheme 自动拉起 Fish Pocket（iOS 公开 API 无法按 bundle id 拉起第三方 App），
+        // 由测试者点开始后立即手动切走，探针留在后台继续采样。
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
             Task { @MainActor in
-                let candidates = ["dsh://", "fishpocket://"]
-                var opened = false
-                for scheme in candidates {
-                    if let url = URL(string: scheme), UIApplication.shared.canOpenURL(url) {
-                        UIApplication.shared.open(url)
-                        self.note("已尝试打开 \(scheme)")
-                        opened = true
-                        break
-                    }
-                }
-                if !opened {
-                    self.note("两个 scheme 都打不开，请手动切到 Fish Pocket（com.wsw.dsh-ios）")
-                }
+                self.note("请现在手动切到别的 App，停 30 秒以上再切回来")
             }
         }
     }
@@ -153,29 +150,30 @@ final class Probe: ObservableObject {
 
         let values = samples.map(\.readback)
         guard let mn = values.min(), let mx = values.max() else { a1Report = "无采样"; return }
-        let drift = abs(Double(mn) - target)
         let bgCount = samples.filter { !$0.foreground }.count
-        let pass = (mx - mn) <= 0.02 && drift <= 0.02
+        let swing = mx - mn                                  // 最大波动：稳定性指标
+        let base = initialBrightness >= 0 ? initialBrightness : Double(mx)
+        let drop = base - mn                                 // 相对初始亮度下降量：有效性指标
+        let stable = swing <= 0.02                           // 30 点全程几乎不动
+        let dimmed = drop >= 0.2 || mn <= 0.02               // 大幅下降，或已落到接近 0
+        let pass = stable && dimmed && initialBrightness >= 0
+
+        func f(_ v: Double) -> String { String(format: "%.3f", v) }
 
         a1Report = """
         采样 \(samples.count) 点（其中后台 \(bgCount) 点）
-        目标 \(String(format: "%.2f", target))　最低 \(String(format: "%.3f", mn))　最高 \(String(format: "%.3f", mx))
-        最大波动 \(String(format: "%.3f", mx - mn))　与目标偏差 \(String(format: "%.3f", drift))
-        判定：\(pass ? "通过 —— 写完切走 30 秒不回弹（A1 成立）" : "不通过 —— 亮度被系统或环境改写，需看 CSV 定位时刻")
+        初始 \(f(base))　目标 \(String(format: "%.2f", target))　回读最低 \(f(mn))　最高 \(f(mx))
+        最大波动 \(f(swing))　相对初始下降 \(f(drop))
+        判定：\(pass ? "通过 —— 写后切走亮度大幅下降且 30 秒内不回升（A1 成立）" : "不通过 —— 亮度未下降或中途回升，需看 CSV 定位时刻")
 
-        备注：若后台采样点为 0，说明 App 一进后台就被挂起，本机拿不到后台读数；此时以「肉眼 30 秒不变亮」为准，并把结果记为"肉眼通过 / 数据不可用"。
+        判据说明：有效性看「相对初始亮度下降 ≥0.20 或已降到 ≤0.02」，稳定性看「30 点最大波动 ≤0.02」，不再与目标值硬比。系统会把低于下限的写入值饱和到 0，回读 0.000 即为正常生效。
+        若初始值未记录到（initial 为 —），本次判据不成立，需重测。
         """
         note("A1 结束")
     }
 
-    func openFishPocket() {
-        for scheme in ["dsh://", "fishpocket://"] {
-            if let url = URL(string: scheme), UIApplication.shared.canOpenURL(url) {
-                UIApplication.shared.open(url); note("手动按钮打开 \(scheme)"); return
-            }
-        }
-        note("scheme 均不可用，请从后台程序切过去")
-    }
+    // 已移除「切 Fish Pocket」：iOS 公开 API 只能走 URL scheme，不能按 bundle id 拉起第三方 App；
+    // Fish Pocket（com.wsw.dsh-ios）未注册可用 scheme，改为测试者手动从后台切换。
 
     func exportCSV() {
         note("CSV 路径：\(csvURL.path)")
@@ -206,7 +204,7 @@ final class Probe: ObservableObject {
         a3Timer?.invalidate(); a3Timer = nil
         keepAwake = false
         UIApplication.shared.isIdleTimerDisabled = false
-        a3Report = "若 10 分钟内屏幕一直亮着 → 通过（宿主前台常亮有效）；若中途自动锁屏 → 不通过，说明该 App 已不在前台活跃"
+        a3Report = "若 10 分钟内屏幕一直亮着、且中途超过系统自动锁定时长（如 3 分钟）仍不锁 → 通过（宿主前台常亮有效）；若中途自动锁屏 → 不通过，说明该 App 已不在前台活跃。以肉眼观察为准，结束复位后屏幕应立刻恢复自动锁定。"
         note("A3 结束，isIdleTimerDisabled = false")
     }
 
@@ -247,10 +245,11 @@ struct ContentView: View {
                         HStack {
                             Button("只写一次（不测）") { probe.applyTarget() }
                             Button("开始 A1 测试") { probe.startA1() }.disabled(probe.a1Running)
-                            Button("切 Fish Pocket") { probe.openFishPocket() }
                         }
-                        Text("当前回读：\(probe.liveBrightness < 0 ? "—" : String(format: "%.3f", probe.liveBrightness))")
+                        Text("初始亮度：\(probe.initialBrightness < 0 ? "—" : String(format: "%.3f", probe.initialBrightness))　当前回读：\(probe.liveBrightness < 0 ? "—" : String(format: "%.3f", probe.liveBrightness))")
                             .font(.system(.footnote, design: .monospaced))
+                        Text("点开始后请立刻手动切到别的 App，停 30 秒以上再切回来；探针留在后台继续采样。")
+                            .font(.footnote)
                         if !probe.a1Report.isEmpty {
                             Text(probe.a1Report).font(.system(.footnote, design: .monospaced))
                         }
