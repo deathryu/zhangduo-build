@@ -1933,8 +1933,8 @@ class ActionHandler {
                 + "SKILL.md frontmatter, update now, before anything else — even if your copy calls version gaps "
                 + "advisory (older copies did). CLI: sh ~/.ictrl/bin/ictrl.sh update <folder containing your SKILL.md> "
                 + "(an ictrl.sh without `update` must first be refreshed: wget -qO ~/.ictrl/bin/ictrl.sh "
-                + "http://<host>:8200/skill/clients/cli.sh). Python: curl -o <that folder>/SKILL.md http://<host>:8200/skill "
-                + "&& curl -o ictrl_rpc.py http://<host>:8200/skill/clients/python. Then re-read SKILL.md. "
+                + "http://<host>:8210/skill/clients/cli.sh). Python: curl -o <that folder>/SKILL.md http://<host>:8210/skill "
+                + "&& curl -o ictrl_rpc.py http://<host>:8210/skill/clients/python. Then re-read SKILL.md. "
                 + "If this device is OLDER than your copy, don't downgrade: use only what `capabilities` lists."
             ),
             // Coordinate space that tap/swipe/drag/long_press use:

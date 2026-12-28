@@ -131,7 +131,7 @@ struct DDIMountView: View {
     @MainActor private func onWiFiChanged(_ connected: Bool) { onWiFi = connected }
 
     private func refreshVPNState() {
-        vpnInstalled = LocalDevVPN.isInstalled
+        vpnInstalled = LoopbackSettings.isTunnelAppInstalled
         // Up means a connection through the tunnel worked — not that some
         // address looks right: another VPN can use the same range, and
         // LocalDevVPN's addresses are configurable. One probe at a time; the
@@ -139,7 +139,7 @@ struct DDIMountView: View {
         if !probing {
             probing = true
             Task { @MainActor in
-                let result = await LocalDevVPN.probeTunnel()
+                let result = await LoopbackSettings.probe()
                 tunnelProbe = result
                 interfacesSeen = LocalDevVPN.interfaceSummary()
                 tunnelUp = result == .reachable
@@ -158,11 +158,11 @@ struct DDIMountView: View {
             stepRow(4, done: tunnelUp,
                     title: L10n.t(.startLocalDevVPN),
                     detail: tunnelUp
-                        ? "\(L10n.t(.tunnelUpDetail)) (\(DDIMounter.tunnelAddress))"
+                        ? "\(L10n.t(.tunnelUpDetail)) (\(LoopbackSettings.addressText))"
                         : tunnelProbe == .localNetworkDenied
                           ? L10n.t(.localNetworkDeniedDetail)
                           : vpnInstalled
-                            ? "\(L10n.t(.vpnInstalledDetail)) (\(DDIMounter.tunnelAddress))"
+                            ? "\(L10n.t(.vpnInstalledDetail)) (\(LoopbackSettings.addressText))"
                             : L10n.t(.vpnMissingDetail))
 
             if !tunnelUp, tunnelProbe == .localNetworkDenied {
@@ -170,11 +170,23 @@ struct DDIMountView: View {
                     UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
                 }
             } else if !tunnelUp {
-                actionButton(vpnInstalled ? L10n.t(.openVPNAndConnect) : L10n.t(.getVPNFromAppStore)) {
-                    // enable? starts the tunnel and bounces back to us; the bare
-                    // App Store link is the fallback when it isn't installed.
-                    UIApplication.shared.open(vpnInstalled ? LocalDevVPN.enableURL
-                                                           : LocalDevVPN.appStoreURL)
+                if LoopbackSettings.provider == .localDevVPN, !vpnInstalled {
+                    // LocalDevVPN is off the App Store and its old link
+                    // dead-ends, so this offers the replacement rather than
+                    // sending the user to a 404 in the App Store.
+                    actionButton("改用 Clash Mi") {
+                        LoopbackSettings.provider = .clashMi
+                        if let url = LoopbackKind.clashMi.storeURL { UIApplication.shared.open(url) }
+                    }
+                } else {
+                    actionButton(vpnInstalled ? L10n.t(.openVPNAndConnect) : L10n.t(.getVPNFromAppStore)) {
+                        openTunnelApp()
+                    }
+                }
+                if vpnInstalled, let cfg = LoopbackSettings.provider.installConfigURL {
+                    actionButton("一键导入回环配置") {
+                        UIApplication.shared.open(cfg)
+                    }
                 }
             }
         } header: {
@@ -187,9 +199,23 @@ struct DDIMountView: View {
                 // changed tunnel address is visible at a glance.
                 Text(L10n.t(.cannotStartVPNFooter) + "\n\n" + L10n.t(.interfacesSeen) + " " + interfacesSeen)
             } else {
-                Text(L10n.t(.cannotStartVPNFooter))
+                Text(L10n.t(.cannotStartVPNFooter) + "\n\n"
+                     + LoopbackSettings.provider.displayName + "：" + LoopbackSettings.provider.setupHint)
             }
         }
+    }
+
+    /// Open the selected tunnel app: straight into "connect" when it takes a
+    /// callback URL, else into a config import, else the app itself — and to the
+    /// App Store only when it really isn't installed.
+    private func openTunnelApp() {
+        let kind = LoopbackSettings.provider
+        if vpnInstalled {
+            if let enable = kind.enableURL { UIApplication.shared.open(enable); return }
+            if let cfg = kind.installConfigURL { UIApplication.shared.open(cfg); return }
+            if let scheme = URL(string: kind.scheme + "://") { UIApplication.shared.open(scheme); return }
+        }
+        if let store = kind.storeURL { UIApplication.shared.open(store) }
     }
 
     // ② Wi-Fi. The tunnel rides the local network interface, which cellular

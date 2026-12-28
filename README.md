@@ -30,7 +30,7 @@
 
 iCTRL turns an iPhone into a controllable automation endpoint. It runs a
 long-lived XCUITest runner that exposes a **JSON-RPC 2.0 API over HTTP** (default
-port `8200`), so an AI agent — or any HTTP client — can drive the device: tap,
+port `8210`), so an AI agent — or any HTTP client — can drive the device: tap,
 swipe, type, read the UI tree, take screenshots, launch apps, open URLs, and more.
 
 Unlike a raw XCUITest script, iCTRL is designed to be **discovered and driven by a
@@ -50,7 +50,7 @@ faster.
 **Hand it to your agent in one sentence.** Once the runner is up (with remote
 access enabled, if the agent isn't on the phone), tell your agent:
 
-> *"My iPhone is running iCTRL at 192.168.1.20:8200 — figure out how to drive it."*
+> *"My iPhone is running iCTRL at 192.168.1.20:8210 — figure out how to drive it."*
 
 It finds the manual at `GET /skill` and the method list at `GET /schema`,
 downloads a client from the device, and asks to pair. Approve the pairing
@@ -68,7 +68,7 @@ flowchart LR
 
   subgraph phone["iPhone"]
     direction TB
-    R["iCTRL runner :8200<br/>127.0.0.1 only by default"]
+    R["iCTRL runner :8210<br/>127.0.0.1 only by default"]
     N["🔔 Runner notifications<br/>✅ Allow pairing · 🌐 Remote Access · 📡 Nearby · 🛑 Stop"]
     N -. "🌐 Remote Access opens it to the LAN" .-> R
   end
@@ -87,7 +87,7 @@ An agent on the phone itself, such as Minis, reaches the runner on
 and the same Wi-Fi network.
 
 - **Bundle ID:** `com.deathryu.zhangduo`
-- **Transport:** JSON-RPC 2.0 over HTTP, port `8200`
+- **Transport:** JSON-RPC 2.0 over HTTP, port `8210`
 - **Auth:** encrypted envelope (X25519 pairing → HMAC-SHA256 sealed requests)
 - **Shipped as two IPAs:** `iCTRLUITests-Runner.ipa` (the automation engine —
   **required, and the one that must be running**) + `iCTRL.ipa` (the
@@ -522,7 +522,7 @@ python3 ictrl_rpc.py --nearby "iPhone 15 (7f3a)" call device_info   # or an id p
 With remote access enabled, from another machine on the same Wi-Fi:
 
 ```bash
-curl http://<device-ip>:8200/schema
+curl http://<device-ip>:8210/schema
 ```
 
 If that returns a JSON document, the runner is up.
@@ -548,15 +548,15 @@ hand-roll the crypto — download a client from the device itself:
 
 ```bash
 # Fetch the reference client (unauthenticated)
-curl -o ictrl_rpc.py http://<device-ip>:8200/skill/clients/python
+curl -o ictrl_rpc.py http://<device-ip>:8210/skill/clients/python
 
 # Pair once — long-press the pairing notification on the phone → ✅ Allow
 # (blocks up to 60s). Standard library only, no packages to install.
-python3 ictrl_rpc.py --host <device-ip>:8200 pair
+python3 ictrl_rpc.py --host <device-ip>:8210 pair
 
 # Drive it
-python3 ictrl_rpc.py --host <device-ip>:8200 call device_info
-python3 ictrl_rpc.py --host <device-ip>:8200 call tap '{"x":100,"y":200}'
+python3 ictrl_rpc.py --host <device-ip>:8210 call device_info
+python3 ictrl_rpc.py --host <device-ip>:8210 call tap '{"x":100,"y":200}'
 ```
 
 No address at hand? Turn on nearby discovery and use `scan` / `--nearby`
@@ -569,7 +569,7 @@ with no Python.
 
 **`GET /skill`** returns the full operating manual in Markdown, so you don't need
 to brief an agent yourself. Give it the address ("*My iPhone is running iCTRL at
-192.168.1.20:8200 — figure out how to drive it.*") and it will read the manual
+192.168.1.20:8210 — figure out how to drive it.*") and it will read the manual
 and drive the device from there.
 
 ## API surface

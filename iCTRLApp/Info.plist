@@ -75,6 +75,8 @@
 		<string>stikdebug</string>
 		<string>stikjit</string>
 		<string>localdevvpn</string>
+		<string>clashmi</string>
+		<string>stosvpn</string>
 	</array>
 </dict>
 </plist>

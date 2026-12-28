@@ -16,9 +16,12 @@ struct SettingsView: View {
     @State private var ddi = DeveloperDiskImage.status()
     @State private var launchFailed = false
     @State private var showMountSheet = false
-    @StateObject private var runner = RunnerStatus(port: 8200)
+    @StateObject private var runner = RunnerStatus(port: 8210)
     @EnvironmentObject private var runnerAdmin: RunnerAdmin
     @State private var logCount = AppLog.allFiles().count
+    /// Last probe of the loopback channel; nil means "not asked yet".
+    @State private var loopbackProbe: LoopbackProbe?
+    @State private var loopbackChecking = false
 
 
     /// The runner registers this scheme; opening it starts the automation server.
@@ -34,12 +37,10 @@ struct SettingsView: View {
     /// URL). Paired, the app stops it with `config{stop_server:true}` instead.
     private static let runnerStopURL = URL(string: "zhangduo://stop?callback=zhangduo-app://stopped")!
 
-    /// Provides the local loopback tunnel StikDebug needs to reach lockdownd.
-    /// Deliberately an App Store link and not a deep link: neither LocalDevVPN
-    /// nor its predecessor StosVPN registers a URL scheme, so any
-    /// `localdevvpn://` we invented would fail silently. StosVPN has also been
-    /// pulled from the App Store, which is why LocalDevVPN is the one named here.
-    private static let localDevVPNURL = URL(string: "https://apps.apple.com/app/localdevvpn/id6755608044")!
+    /// The loopback download link used to be a hard-coded LocalDevVPN id. That
+    /// app is off the App Store and the id now dead-ends, so the link belongs to
+    /// the selected provider (`LoopbackKind.storeURL`) — and a delisted provider
+    /// offers a working alternative instead of a broken link.
 
     /// StikDebug mounts the DDI on-device. It registers both `stikdebug://` and
     /// the legacy `stikjit://`; bare scheme just opens the app.
@@ -58,13 +59,25 @@ struct SettingsView: View {
             // trying if our mount fails on a device we haven't seen.
             if !ddi.isMounted {
                 Section {
-                    HelperRow(
-                        index: 1,
-                        title: "LocalDevVPN",
-                        detail: "Required either way — it makes this device's debug service reachable.",
-                        actionTitle: "App Store",
-                        url: Self.localDevVPNURL
-                    )
+                    if let loopbackStore = LoopbackSettings.provider.storeURL {
+                        HelperRow(
+                            index: 1,
+                            title: LoopbackSettings.provider.displayName,
+                            detail: "Required either way — it makes this device's debug service "
+                                  + "reachable. " + LoopbackSettings.provider.setupHint,
+                            actionTitle: "获取",
+                            url: loopbackStore
+                        )
+                    } else {
+                        HelperRow(
+                            index: 1,
+                            title: LoopbackSettings.provider.displayName + "（已下架）",
+                            detail: LoopbackSettings.provider.setupHint,
+                            actionTitle: "改用 Clash Mi",
+                            url: LoopbackKind.clashMi.storeURL
+                               ?? URL(string: "https://apps.apple.com/cn/search?term=Clash%20Mi")!
+                        )
+                    }
                     HelperRow(
                         index: 2,
                         title: "StikDebug",
@@ -91,6 +104,10 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            loopbackSection
+
+            swiptSection
 
             serverSection
 
@@ -135,6 +152,7 @@ struct SettingsView: View {
             ddi = DeveloperDiskImage.status()
             logCount = AppLog.allFiles().count
             runner.startPolling()
+            probeLoopback()
         }
         .onDisappear { runner.stopPolling() }
         .onOpenURL { url in
@@ -153,6 +171,137 @@ struct SettingsView: View {
             ddi = DeveloperDiskImage.status()
         }) {
             DDIMountView()
+        }
+    }
+
+    // MARK: - Loopback channel
+
+    /// Which app publishes this device's debug service, the experimental switch
+    /// that tries to do without one, and what the channel answers right now.
+    private var loopbackSection: some View {
+        Section {
+            Picker("回环来源", selection: Binding(
+                get: { LoopbackSettings.provider },
+                set: { LoopbackSettings.provider = $0; probeLoopback() }
+            )) {
+                ForEach(LoopbackKind.allCases) { kind in
+                    Text(kind.displayName).tag(kind)
+                }
+            }
+
+            HStack {
+                Text("探测结果")
+                Spacer()
+                HStack(spacing: 6) {
+                    if loopbackChecking {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Circle()
+                            .fill(loopbackProbe == .reachable ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                    }
+                    Text(loopbackText).foregroundColor(.secondary)
+                }
+            }
+
+            HStack {
+                Text("服务地址")
+                Spacer()
+                Text(verbatim: LoopbackSettings.addressText)
+                    .font(.system(.body, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+
+            Toggle("实验性：直连 127.0.0.1:49152", isOn: Binding(
+                get: { LoopbackSettings.directProbe },
+                set: { LoopbackSettings.directProbe = $0; probeLoopback() }
+            ))
+
+            Button {
+                probeLoopback()
+            } label: {
+                Label("重新探测", systemImage: "waveform.path.ecg")
+            }
+        } header: {
+            Text("回环通道")
+        } footer: {
+            Text(loopbackFooter)
+        }
+    }
+
+    private var loopbackText: String {
+        switch loopbackProbe {
+        case .reachable?: return "已连通"
+        case .localNetworkDenied?: return "本地网络权限被拒"
+        case .unreachable?: return "不通"
+        case nil: return "未探测"
+        }
+    }
+
+    private var loopbackFooter: String {
+        var lines: [String] = [LoopbackSettings.provider.setupHint]
+        if LoopbackSettings.directProbe {
+            lines.append("直连开关是实验项：通了说明这版 iOS 允许 App 直连自己的 remoted，隧道 App 整条可以省掉；不通就是被拦，关掉它改用隧道。")
+        }
+        lines.append("启动 Runner 仍会撞系统密码弹窗：那是 iOS 的自动化授权密码，不是 App 密码，绕不过去。")
+        lines.append("同刻只能挂一个 VPN：回环隧道和别的 VPN／DNS 拦截互斥，挂载前先断开。")
+        return lines.joined(separator: "\n\n")
+    }
+
+    private func probeLoopback() {
+        guard !loopbackChecking else { return }
+        loopbackChecking = true
+        Task { @MainActor in
+            loopbackProbe = await LoopbackSettings.probe()
+            loopbackChecking = false
+        }
+    }
+
+    // MARK: - Swipt readiness
+
+    private struct ReadinessItem: Identifiable {
+        let id: String
+        let ok: Bool
+    }
+
+    /// Four gates, in the order they fail in practice. The first two are what
+    /// this app's own mount needs; Swipt additionally wants Wi-Fi, because its
+    /// channel is bound to the LAN interface.
+    private var readinessItems: [ReadinessItem] {
+        [
+            ReadinessItem(id: "Developer Disk Image 已挂载", ok: ddi.isMounted),
+            ReadinessItem(id: "回环连通（\(LoopbackSettings.addressText)）", ok: loopbackProbe == .reachable),
+            ReadinessItem(id: "Runner 在跑（127.0.0.1:8210）", ok: runner.isRunning),
+            ReadinessItem(id: "当前是 Wi-Fi（Swipt 的通道只绑局域网接口）",
+                          ok: NetworkTypeMonitor.shared.current == .wifi)
+        ]
+    }
+
+    private var swiptSection: some View {
+        Section {
+            HStack {
+                Text("Swipt 就绪")
+                Spacer()
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(readinessItems.allSatisfy(\.ok) ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    Text(readinessItems.allSatisfy(\.ok) ? "就绪" : "未就绪")
+                        .foregroundColor(.secondary)
+                }
+            }
+            ForEach(readinessItems) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: item.ok ? "checkmark.circle.fill" : "circle")
+                        .foregroundColor(item.ok ? .green : .secondary)
+                    Text(item.id).font(.footnote)
+                    Spacer()
+                }
+            }
+        } header: {
+            Text("Swipt 就绪门控")
+        } footer: {
+            Text("四项全绿才是 Swipt 能跑的完整前提。掌舵自己的挂载只要前两项；Swipt 的通道另外还要 Wi-Fi。")
         }
     }
 

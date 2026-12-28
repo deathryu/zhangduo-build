@@ -47,46 +47,9 @@ enum LocalDevVPN {
     /// what the mount needs, and it tells a Local Network denial apart from
     /// "nothing there".
     static func probeTunnel(timeout: TimeInterval = 1.5) async -> TunnelProbe {
-        let host = NWEndpoint.Host(DDIMounter.tunnelAddress)
-        guard let port = NWEndpoint.Port(rawValue: DDIMounter.tunnelPort) else { return .unreachable("bad port") }
-        let conn = NWConnection(host: host, port: port, using: .tcp)
-        let queue = DispatchQueue(label: "ictrl.tunnel.probe")
-        let result: TunnelProbe = await withCheckedContinuation { cont in
-            var done = false
-            func finish(_ r: TunnelProbe) {
-                guard !done else { return }
-                done = true
-                conn.cancel()
-                cont.resume(returning: r)
-            }
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    finish(.reachable)
-                case .waiting(let err), .failed(let err):
-                    if #available(iOS 14.2, *), conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
-                        finish(.localNetworkDenied)
-                    } else if case .waiting = state {
-                        // Keep waiting: a refused connect retries until the timeout.
-                        _ = err
-                    } else {
-                        finish(.unreachable(err.localizedDescription))
-                    }
-                default:
-                    break
-                }
-            }
-            conn.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout) {
-                if #available(iOS 14.2, *), conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
-                    finish(.localNetworkDenied)
-                } else {
-                    finish(.unreachable("no answer in \(timeout)s"))
-                }
-            }
-        }
-        ictrlLog("Tunnel probe \(DDIMounter.tunnelAddress):\(DDIMounter.tunnelPort) → \(result); interfaces: \(interfaceSummary())")
-        return result
+        await LoopbackProbeKit.probe(host: DDIMounter.tunnelAddress,
+                                    port: DDIMounter.tunnelPort,
+                                    timeout: timeout)
     }
 
     /// Every IPv4 address on an up interface, as "name address" — for the log

@@ -20,8 +20,17 @@ enum DDIError: LocalizedError {
         case .missingImage:
             return "Developer Disk Image files are missing — download them first."
         case .tunnelDown:
-            return "LocalDevVPN isn't connected. The tunnel doesn't survive a reboot — "
-                 + "open LocalDevVPN and connect it (step 1), then mount again."
+            // Two different failures read as the same "nothing answered", so the
+            // message names the step that actually has to change: connect the
+            // tunnel, or turn the experimental direct switch back off.
+            if LoopbackSettings.directProbe {
+                return "Nothing answered at \(LoopbackSettings.addressText): this iOS build "
+                     + "refused a direct connection to the device's own debug service. "
+                     + "Turn the experimental direct-loopback switch off and use a tunnel app."
+            }
+            let app = LoopbackSettings.provider.displayName
+            return "\(app) isn't connected. The tunnel doesn't survive a reboot — "
+                 + "open \(app) and connect it (step 1), then mount again."
         case .localNetworkDenied:
             return "iOS blocked the connection to the tunnel: Local Network access is off for iCTRL. "
                  + "Turn it on in Settings → Privacy & Security → Local Network (or Settings → iCTRL), then mount again."
@@ -48,11 +57,12 @@ enum DDIError: LocalizedError {
 @MainActor
 final class DDIMounter: ObservableObject {
 
-    /// Where LocalDevVPN/StosVPN publishes this device. Both use the same
-    /// address, and it is not configurable in either app.
-    static let tunnelAddress = "10.7.0.1"
+    /// Where a tunnel provider publishes this device. LocalDevVPN, Clash Mi and
+    /// StosVPN all use the same address and none of them lets you change it.
+    /// The experimental direct switch overrides it — see `LoopbackSettings`.
+    static var tunnelAddress: String { LoopbackSettings.tunnelHost }
     /// `remoted` — the RemotePairing service the tunnel exposes.
-    static let tunnelPort: UInt16 = 49152
+    static let tunnelPort: UInt16 = LoopbackSettings.tunnelPort
 
     enum Phase: Equatable {
         case idle
@@ -93,7 +103,7 @@ final class DDIMounter: ObservableObject {
             // VPN surfaces as "device socket io failed", which names a socket
             // rather than the step the user has to fix — and the tunnel is down
             // after every reboot, so this is the common case, not an edge one.
-            switch await LocalDevVPN.probeTunnel() {
+            switch await LoopbackSettings.probe() {
             case .reachable: break
             case .localNetworkDenied: throw DDIError.localNetworkDenied
             case .unreachable: throw DDIError.tunnelDown
