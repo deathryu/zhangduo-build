@@ -88,6 +88,7 @@ jobs:
               "BrightnessProbe.ipa": "com.deathryu.zhangduo.probe",
           }
           bad = []
+          versions = {}
           for ipa, want in expect.items():
               with zipfile.ZipFile(ipa) as z:
                   names = [n for n in z.namelist()
@@ -101,15 +102,28 @@ jobs:
                          for s in t.get("CFBundleURLSchemes", [])]
               print(f"{ipa}: {plist}")
               print(f"  id={got} display={disp} schemes={schemes} bonjour={info.get('NSBonjourServices')}")
+              versions[ipa] = (info.get("CFBundleShortVersionString"),
+                               info.get("CFBundleVersion"))
+              print(f"  version={versions[ipa][0]} build={versions[ipa][1]}")
               if got != want:
                   print(f"  expected {want}")
                   bad.append(ipa)
               if got and got.startswith("com.openminis"):
                   print("  collides with upstream iCTRL")
                   bad.append(ipa)
+          base = versions.get("zhangduo.ipa")
+          if not base or base[0] is None or base[1] is None:
+              print(f"  app IPA carries no version pair: {base}")
+              bad.append("zhangduo.ipa")
+          else:
+              for ipa, pair in sorted(versions.items()):
+                  if pair != base:
+                      print(f"  version mismatch {ipa}: {pair} != app {base}")
+                      bad.append(ipa)
           if bad:
-              sys.exit(f"bundle id check failed: {bad}")
+              sys.exit(f"bundle/version check failed: {bad}")
           print("bundle ids OK: no collision with com.openminis.ictrl*")
+          print(f"version pair on all three IPAs: {base[0]} ({base[1]})")
           PY
 
       - name: Report artifacts

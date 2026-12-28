@@ -37,6 +37,18 @@ PROBE_TARGET  = BrightnessProbe
 PROBE_APP     = BrightnessProbe.app
 PROBE_IPA     = BrightnessProbe.ipa
 
+# The version pair this build ships, e.g. "1.0.1 (2)".
+#
+# project.yml carries the same two numbers for the app and the probe, and it is
+# authoritative for those two. The Runner is the exception: XCTest ships its
+# Info.plist as a template that ignores MARKETING_VERSION and
+# CURRENT_PROJECT_VERSION, so `ipa` writes the pair into that plist by hand
+# (see the PlistBuddy block below). Keep the three in step -- project.yml x2 and
+# here -- every time something ships. The Runner matters most: it is the process
+# that answers /whoami, so its CFBundleVersion is the one you read on the phone.
+SHIP_VERSION  ?= 1.0.1
+SHIP_BUILD    ?= 2
+
 # Signing identity is read from the freshly-built app (below, in `ipa`) so the
 # re-sign uses EXACTLY what xcodebuild chose from the Xcode project's automatic
 # signing — never a guessed keychain identity. Do NOT hardcode it here.
@@ -102,7 +114,12 @@ ipa: build
 	$$PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles array" "$$PLIST"; \
 	i=0; for n in AppIcon20x20 AppIcon29x29 AppIcon40x40 AppIcon76x76 AppIcon83.5x83.5; do \
 		$$PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:$$i string $$n" "$$PLIST"; i=$$((i+1)); \
-	done
+	done; \
+	$$PB -c "Set :CFBundleShortVersionString $(SHIP_VERSION)" "$$PLIST" 2>/dev/null \
+		|| $$PB -c "Add :CFBundleShortVersionString string $(SHIP_VERSION)" "$$PLIST"; \
+	$$PB -c "Set :CFBundleVersion $(SHIP_BUILD)" "$$PLIST" 2>/dev/null \
+		|| $$PB -c "Add :CFBundleVersion string $(SHIP_BUILD)" "$$PLIST"; \
+	printf 'runner version: %s (%s)\n' "$$($$PB -c 'Print :CFBundleShortVersionString' "$$PLIST")" "$$($$PB -c 'Print :CFBundleVersion' "$$PLIST")"
 	@echo "🔧 Stripping XCTest frameworks from Runner..."
 	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCTAutomationSupport.framework"
 	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCTest.framework"
