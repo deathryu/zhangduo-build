@@ -117,7 +117,7 @@ struct SettingsView: View {
                 HStack {
                     Text(L10n.t(.versionLabel))
                     Spacer()
-                    Text("1.0.0")
+                    Text(verbatim: Self.appVersionText)
                         .foregroundColor(.secondary)
                 }
                 HStack {
@@ -146,7 +146,7 @@ struct SettingsView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("iCTRL")
+        .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             ddi = DeveloperDiskImage.status()
@@ -658,6 +658,15 @@ private struct LabeledRow: View {
 enum DeviceInfo {
     /// e.g. "iPhone17,2". `UIDevice.model` only ever says "iPhone", which
     /// doesn't distinguish the hardware people actually care about here.
+    /// "1.0.1 (2)" — marketing version plus build number. The build number
+    /// moves on every ship so two IPAs of the same marketing version are still
+    /// distinguishable from inside the app.
+    static var appVersionText: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(short) (\(build))"
+    }
+
     static var modelIdentifier: String {
         // On the simulator `utsname.machine` reports the *host* architecture
         // ("arm64"), not a device model — the real identifier is passed in the

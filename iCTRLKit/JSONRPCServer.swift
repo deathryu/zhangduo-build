@@ -512,10 +512,17 @@ class JSONRPCServer {
         case ("GET", "/whoami"):
             // Only what a client needs to pick its key: the name and anything
             // else about the device stay behind authentication (device_info).
+            let appShort = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+            let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
             let info: [String: Any] = [
                 "device_id": NearbyIdentity.deviceID,
                 "protocol_version": RPCMethodRegistry.protocolVersion,
+                // server_version now ends in "+<commit>", so a single /whoami
+                // tells you WHICH build answered — no reinstall guessing.
                 "server_version": RPCMethodRegistry.serverVersion,
+                // Marketing+build, the pair the installer world compares:
+                // "1.0.1 (2)". Distinct from the SDK-style server_version.
+                "app_version": "\(appShort) (\(appBuild))",
             ]
             let data = (try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys])) ?? Data("{}".utf8)
             // Same-origin only: any web page the phone (or a LAN browser)

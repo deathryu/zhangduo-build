@@ -20,7 +20,7 @@ struct MainView: View {
                 Spacer()
             }
             .animation(.easeInOut(duration: 0.35), value: appState.sessions.count)
-            .navigationTitle("iCTRL")
+            .navigationTitle("掌舵")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 // M1: the console is the primary surface now — brightness, keep-awake

@@ -56,8 +56,8 @@ targets:
         PRODUCT_NAME: zhangduo
         PRODUCT_BUNDLE_IDENTIFIER: "com.deathryu.zhangduo"
         GENERATE_INFOPLIST_FILE: YES
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "1.0.1"
+        CURRENT_PROJECT_VERSION: 2
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -101,6 +101,11 @@ targets:
         #   com.deathryu.zhangduo.uitests -> com.deathryu.zhangduo.uitests.xctrunner
         PRODUCT_BUNDLE_IDENTIFIER: "com.deathryu.zhangduo.uitests"
         GENERATE_INFOPLIST_FILE: YES
+        # Same numbers as the app: the Runner is the process that actually
+        # answers /whoami, so its CFBundleVersion is the one to check on the
+        # phone after installing.
+        MARKETING_VERSION: "1.0.1"
+        CURRENT_PROJECT_VERSION: 2
         CODE_SIGN_STYLE: Automatic
         SWIFT_OBJC_BRIDGING_HEADER: iCTRLUITests/XCTestPrivate-Bridging-Header.h
         # The server runs in THIS (runner) process, so the runner is the app that
@@ -137,8 +142,8 @@ targets:
         PRODUCT_NAME: BrightnessProbe
         PRODUCT_BUNDLE_IDENTIFIER: "com.deathryu.zhangduo.probe"
         GENERATE_INFOPLIST_FILE: YES
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "1.0.1"
+        CURRENT_PROJECT_VERSION: 2
         CODE_SIGN_STYLE: Automatic
         INFOPLIST_KEY_CFBundleDisplayName: "BrightnessProbe"
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
