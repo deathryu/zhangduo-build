@@ -3298,23 +3298,45 @@ class ActionHandler {
         // is public, works, and answers the question that actually matters: did
         // the app we were in stop being foreground?
         if springboardPID == 0 { springboardPID = ForegroundApp.processID(forBundleID: springboard) }
-        func leftForeground() -> Bool {
-            guard let bid = before, bid != springboard else {
-                // Nothing was in front (already home), or SpringBoard itself —
-                // there is nothing to leave, so the press has nothing to prove.
-                return true
+        /// Is SpringBoard the app in front — asked directly, not inferred from
+        /// "did the app we were in stop being frontmost".
+        ///
+        /// The runner is attached inside an app container, and there the
+        /// foreground lookup can come back empty. The old check read that
+        /// "unknown" as "nothing was in front, so we are already home" and
+        /// reported success without ever reaching the activate fallback below.
+        /// Measured consequence: a run reported 回主屏 pass, then read 86 AX
+        /// nodes and OCR'd this very console — the screen had never left.
+        func springboardIsFront() -> Bool {
+            let front = ForegroundApp.frontmostPID()
+            if front > 0 {
+                if springboardPID > 0, front == springboardPID { return true }
+                let sb = ForegroundApp.processID(forBundleID: springboard)
+                if sb > 0, front == sb { return true }
             }
-            // SpringBoard's pid in front is direct proof. The app's own state
-            // below can lag: on iOS 27 it can keep saying "foreground" for seconds
-            // after the home screen is up, failing a press that worked.
-            if springboardPID > 0, ForegroundApp.frontmostPID() == springboardPID { return true }
-            let state = AppState(rawValue: ForegroundApp.appState(forBundleID: bid)) ?? .unknown
-            return state != .foreground
+            // state 4 is runningForeground, and it is the one value this build
+            // has actually measured for SpringBoard (读屏自检 state=4).
+            return AppState(rawValue: ForegroundApp.appState(forBundleID: springboard)) == .foreground
+        }
+
+        func leftForeground() -> Bool {
+            if let bid = before, bid != springboard {
+                // SpringBoard's pid in front is direct proof. The app's own state
+                // can lag: on iOS 27 it can keep saying "foreground" for seconds
+                // after the home screen is up, failing a press that worked.
+                if springboardIsFront() { return true }
+                let state = AppState(rawValue: ForegroundApp.appState(forBundleID: bid)) ?? .unknown
+                return state != .foreground
+            }
+            // Either the foreground lookup found nothing, or it named SpringBoard.
+            // Neither is evidence that we are home — ask SpringBoard itself.
+            return springboardIsFront()
         }
 
         // Poll rather than sleep a fixed interval: the animation is ~300-500ms but
         // varies with what's on screen, and a fixed wait either lies or wastes time.
         var landed = false
+        var viaActivate = false
         for _ in 0..<20 {
             if leftForeground() { landed = true; break }
             usleep(100_000)
@@ -3331,6 +3353,7 @@ class ActionHandler {
             // pressButton: for this years ago precisely because the press was
             // async and unreliable — which matches what this device does.
             iCTRLUITests.logBuffer.append("🏠 press(.home) had no effect — activating SpringBoard instead")
+            viaActivate = true
             _ = ObjCException.catching { _ = ForegroundApp.activateOrLaunchBundleID(springboard) }
             for _ in 0..<20 {
                 if leftForeground() { landed = true; break }
@@ -3349,10 +3372,20 @@ class ActionHandler {
         // At the home screen the front pid is SpringBoard's: learn it, for
         // when XCTest can't report it directly.
         if springboardPID == 0 { springboardPID = ForegroundApp.frontmostPID() }
+        // Report HOW it landed, not just that it did: "verified" here means
+        // SpringBoard was seen in front, which is the only thing that makes the
+        // read that follows describe the home screen.
         return ([
-            "message": .string("Returned to the home screen"),
+            "message": .string(viaActivate
+                ? "Returned to the home screen (by activating SpringBoard; the Home press did nothing)"
+                : "Returned to the home screen"),
             "foreground_app": .string(springboard),
             "previous_app": before.map { JSONValue.string($0) } ?? .null,
+            "verified": .bool(springboardIsFront()),
+            "via": .string(viaActivate ? "activate" : "press"),
+            "springboard_pid": .int(Int(springboardPID)),
+            "frontmost_pid": .int(Int(ForegroundApp.frontmostPID())),
+            "springboard_state": .int(Int(ForegroundApp.appState(forBundleID: springboard))),
         ], nil)
     }
 
@@ -4599,6 +4632,19 @@ class ActionHandler {
         // nodes in 56ms; the full snapshot is the untested side of that trade).
         // Making it a parameter means testing the other side costs one tap.
         let boundedEnabled = cmd.bounded ?? true
+        // What was actually in front when this tree was asked for. On a home
+        // screen read these two must agree; when they do not, the AX tree is
+        // SpringBoard's while every pixel — and therefore every OCR line — belongs
+        // to whatever this names. Measured: 回主屏 reported pass, SpringBoard
+        // answered with 86 nodes, and the OCR text was this console's own title
+        // sitting at y=85, which the locate step then picked as the tap target.
+        let frontAtRead = resolveForegroundBundleId()
+        let frontmostPidAtRead = ForegroundApp.frontmostPID()
+        let springboardPidAtRead = ForegroundApp.processID(forBundleID: "com.apple.springboard")
+        let springboardStateAtRead = ForegroundApp.appState(forBundleID: "com.apple.springboard")
+        let springboardFrontAtRead = (frontmostPidAtRead > 0
+            && frontmostPidAtRead == springboardPidAtRead)
+            || AppState(rawValue: springboardStateAtRead) == .foreground
         let fetchStart = nowMonotonic
 
         // maxChildren is one of only TWO knobs the AX server honours at fetch
@@ -5143,6 +5189,14 @@ class ActionHandler {
             // guessed. Without it a 4-node reply is indistinguishable from a
             // genuinely sparse screen.
             "bundle_id_resolved": .string(inspectedBundleId ?? "com.apple.springboard (inferred)"),
+            // Who was in front while this was fetched. Without it, "the read came
+            // back from SpringBoard" and "the phone is showing the home screen"
+            // are the same statement to the caller, and they are not.
+            "front_bundle_id": .string(frontAtRead ?? "unresolved"),
+            "springboard_front": .bool(springboardFrontAtRead),
+            "frontmost_pid": .int(Int(frontmostPidAtRead)),
+            "springboard_pid": .int(Int(springboardPidAtRead)),
+            "springboard_state": .int(Int(springboardStateAtRead)),
             "total_returned": .int(count),
             "coordinate_space": .string("points"),
             "hint": .string(hint),

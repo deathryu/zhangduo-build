@@ -97,6 +97,12 @@ final class ConsoleFlow: ObservableObject {
         let cfg = ZD.ReadConfig.load()
         var snapshot: [String: Any] = [:]
         var hit: ZDTree.Hit?
+        // Whether the home screen was actually reached, and who was in front when
+        // the tree was fetched. Both are reported by the runner now; without them
+        // a run can say 回主屏 pass and 读屏 pass while describing a different app.
+        var homeOk = true
+        var frontAtRead = "?"
+        var springboardFront = true
 
         var clock = CFAbsoluteTimeGetCurrent()
         func lap() -> Int {
@@ -116,17 +122,58 @@ final class ConsoleFlow: ObservableObject {
             // screen icon name, not the Settings app's own title.
             clock = CFAbsoluteTimeGetCurrent()
             do {
-                _ = try await client.call(ZD.Method.home, timeout: 10)
-                record(.home, .pass("已回到主屏（读屏看的是前台 App）。", backend: .runner), elapsed: lap())
+                let reply = try await client.call(ZD.Method.home, timeout: 10)
+                // The runner verifies the switch itself and says how it landed.
+                // "verified" means SpringBoard was SEEN in front; without it 回主屏
+                // was a promise, and 1.0.15 kept it by reading the console anyway.
+                let verified = (reply["verified"] as? NSNumber)?.boolValue ?? false
+                let via = (reply["via"] as? String) ?? "?"
+                let sbPid = (reply["springboard_pid"] as? NSNumber)?.intValue ?? 0
+                let frontPid = (reply["frontmost_pid"] as? NSNumber)?.intValue ?? 0
+                let sbState = (reply["springboard_state"] as? NSNumber)?.intValue ?? -1
+                let how = via == "activate" ? "Home 键无效，改用激活 SpringBoard" : "Home 键"
+                var detail: [String: Any] = ["via": via, "verified": verified,
+                                             "springboard_pid": sbPid, "frontmost_pid": frontPid,
+                                             "springboard_state": sbState]
+                if let prev = reply["previous_app"] as? String { detail["previous_app"] = prev }
+                if ZDParamStore.bool("flow_home_verify"), !verified {
+                    // One more try from here: the runner's own activate runs inside
+                    // the same call that just pressed Home, and the press can land
+                    // late. The read step re-checks the front app, so this step
+                    // reports what it saw instead of stopping the run — a red line
+                    // with pids in it is worth more than a stopped flow.
+                    var retried = false
+                    if (try? await client.call(ZD.Method.activateApp,
+                                               [ZD.Param.bundleId: ZD.springBoard],
+                                               timeout: 10)) != nil {
+                        retried = true
+                        try? await Task.sleep(nanoseconds: 600 * 1_000_000)
+                    }
+                    record(.home,
+                           .fail("按了（\(how)\(retried ? "，并再激活了一次 SpringBoard" : "")），"
+                                 + "但没能确认前台回到 SpringBoard：SpringBoard pid=\(sbPid)，前台 pid=\(frontPid)，state=\(sbState)。"
+                                 + "继续读屏，用读屏那一刻的前台来核对。",
+                                 backend: .runner, detail: detail),
+                           elapsed: lap())
+                } else {
+                    record(.home, .pass("已回到主屏（\(how)；前台 pid \(frontPid)，SpringBoard pid \(sbPid)，state \(sbState)）。",
+                                        backend: .runner, detail: detail), elapsed: lap())
+                }
                 let settleMs = ZDParamStore.int("flow_home_settle_ms")
                 try? await Task.sleep(nanoseconds: UInt64(max(0, settleMs)) * 1_000_000)
             } catch {
+                homeOk = false
                 record(.home, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
             }
         }
 
         if ZDParamStore.bool("flow_skip_read") {
             record(.read, .pass("已跳过（调试参数）。"), elapsed: 0)
+        } else if !homeOk {
+            // Reading now would describe whatever is still on screen and hand it
+            // to 定位 as if it were the home screen. That is exactly the failure
+            // this run is meant to make visible, so it stops instead.
+            record(.read, .fail("回主屏没确认成功，先不读——否则读到的是别的 App。", backend: .runner), elapsed: 0)
         } else {
             // 2 — read the screen (runner). Dim used to sit right here, and that
             // was the whole bug: set_brightness is a host call, so it pulls this
@@ -192,6 +239,18 @@ final class ConsoleFlow: ObservableObject {
                                                      "knobs": ZDParamStore.changedSummary(),
                                                      "ax_nodes": axCount, "ocr_nodes": ocrCount]
                         if let from = snapshot["bundle_id_resolved"] as? String { detail["read"] = from }
+                        // Who was in front while it was fetched. "the tree came from
+                        // SpringBoard" and "the phone was showing the home screen"
+                        // are different facts, and only the second one makes the
+                        // coordinates in this reply mean anything.
+                        if let front = snapshot["front_bundle_id"] as? String {
+                            frontAtRead = front
+                            detail["front"] = front
+                        }
+                        if let sf = snapshot["springboard_front"] as? NSNumber {
+                            springboardFront = sf.boolValue
+                            detail["springboard_front"] = springboardFront
+                        }
                         if let path = snapshot["snapshot_path"] as? String { detail["path"] = path }
                         if let timing = snapshot["timing"] as? [String: Any] {
                             // NSNumber, not Int: these come out of a decoded JSON dict.
@@ -212,7 +271,8 @@ final class ConsoleFlow: ObservableObject {
                         }
                         let fetch = cost.isEmpty ? "" : "，\(cost)"
                         let split = ocrCount > 0 ? "无障碍 \(axCount) + OCR \(ocrCount)" : "\(axCount)"
-                        record(.read, .pass("读到 \(split) 个节点\(suffix)（\(path)\(fetch)）。",
+                        let frontNote = springboardFront ? "" : "；前台不是主屏（\(frontAtRead)）"
+                        record(.read, .pass("读到 \(split) 个节点\(suffix)（\(path)\(fetch)）\(frontNote)。",
                                             backend: .runner,
                                             detail: detail),
                                elapsed: lap())
@@ -273,6 +333,15 @@ final class ConsoleFlow: ObservableObject {
             let wanted = targetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
             if snapshot.isEmpty {
                 record(.locate, .fail("没有读屏结果，无法定位。", backend: .runner), elapsed: lap())
+            } else if !springboardFront {
+                // The tree said SpringBoard, the pixels said something else. Every
+                // coordinate in this reply belongs to the wrong screen, so picking
+                // one would tap a place that only looks meaningful. Measured: this
+                // is how 定位 came to choose 「掌舵控制台」 at (201,85).
+                record(.locate, .fail("读屏目标虽是 SpringBoard，但读的那一刻前台是「\(frontAtRead)」，不是主屏——"
+                                      + "坐标不属于主屏，不拿来点。先看「回主屏」那一步。",
+                                      backend: .runner, detail: ["front": frontAtRead]),
+                       elapsed: lap())
             } else if !wanted.isEmpty, let found = ZDTree.firstNode(label: wanted, in: snapshot) {
                 hit = found
                 record(.locate,
@@ -289,7 +358,21 @@ final class ConsoleFlow: ObservableObject {
                 // short and carry no sentence punctuation.
                 let homeRead = (snapshot["bundle_id_resolved"] as? String) == ZD.springBoard
                     && ZDParamStore.bool("read_guard_home")
-                let pool = ZDTree.candidateHits(in: snapshot, limit: 60).filter { candidate in
+                // Which half of the reply to pick from. On the home screen the AX
+                // tree is an empty shell (Application / Window / Other, no labels)
+                // while the pixels carry the icon names — so "ocr" is the clean
+                // pool there, and mixing the two is what let a console title sit in
+                // the same pool as app names.
+                let poolMode = ZDParamStore.string("read_pool").lowercased()
+                let everyHit = ZDTree.candidateHits(in: snapshot, limit: 60)
+                func isOCR(_ c: ZDTree.Hit) -> Bool { c.type.lowercased().contains("ocr") }
+                let poolSource: [ZDTree.Hit]
+                switch poolMode {
+                case "ocr": poolSource = everyHit.filter { isOCR($0) }
+                case "ax": poolSource = everyHit.filter { !isOCR($0) }
+                default: poolSource = everyHit
+                }
+                let pool = poolSource.filter { candidate in
                     candidate.y > Self.statusBarBottom
                         && !Self.looksLikeChrome(candidate.label)
                         && !Self.bannedWords.contains { candidate.label.contains($0) }
@@ -312,8 +395,11 @@ final class ConsoleFlow: ObservableObject {
                                detail: ["x": found.x, "y": found.y, "label": found.label, "auto": true]),
                            elapsed: lap())
                 } else {
-                    record(.locate, .fail("目标留空，这次读屏里也没有可点的元素（\(ZDTree.countNodes(in: snapshot)) 个节点）。",
-                                          backend: .runner),
+                    var why = "目标留空，这次读屏里也没有可点的元素（\(ZDTree.countNodes(in: snapshot)) 个节点）。"
+                    if poolMode == "ocr", !everyHit.isEmpty {
+                        why += " 候选池设成了「只用 OCR」，但这次没拿到 OCR 文本——把它改回 auto，或把 OCR 模式设成 always。"
+                    }
+                    record(.locate, .fail(why, backend: .runner),
                            elapsed: lap())
                 }
             } else {

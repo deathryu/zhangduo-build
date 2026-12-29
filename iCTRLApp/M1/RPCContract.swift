@@ -14,6 +14,10 @@ enum ZD {
         static let pageSource = "page_source"
         static let tap = "tap"
         static let home = "home"
+        /// Bring a named app to the front. Used when the Home press lands late:
+        /// activating SpringBoard is a normal foreground switch and does not
+        /// depend on button synthesis.
+        static let activateApp = "activate_app"
         static let screenshot = "screenshot"
         static let setBrightness = "set_brightness"
         static let getBrightness = "get_brightness"

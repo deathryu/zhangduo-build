@@ -97,6 +97,8 @@ enum ZDParamStore {
         .toggle("read_guard_home", ZDParamGroup.read, "主屏定位护栏", true,
                 note: "主屏只接受 App 名长度的短标签，避免把控制台句子当可点元素。"),
         .int("read_guard_max_len", ZDParamGroup.read, "护栏标签长度上限", 12, 4...40),
+        .text("read_pool", ZDParamGroup.read, "候选池来源", "auto",
+              note: "auto = 无障碍 + OCR 一起；ocr = 只用 OCR 文本（主屏无障碍是空壳时，池子最干净）；ax = 只用无障碍。"),
 
         // ── 端到端 ──────────────────────────────────────────────────────
         .toggle("flow_skip_home", ZDParamGroup.flow, "跳过 回主屏", false),
@@ -110,6 +112,8 @@ enum ZDParamStore {
         .double("flow_status_bar_bottom", ZDParamGroup.flow, "状态栏下沿 pt", 80, 0...200,
                 note: "低于这条线的元素不参与定位。"),
         .int("flow_home_settle_ms", ZDParamGroup.flow, "回主屏后等待 ms", 700, 0...3000, step: 100),
+        .toggle("flow_home_verify", ZDParamGroup.flow, "回主屏后校验前台", true,
+                note: "回主屏后实测前台是不是真的 SpringBoard；不是就再切一次，仍不是则这一步报失败、不再往下读。"),
 
         // ── 通道探测 ────────────────────────────────────────────────────
         .int("chan_silent_ms", ZDParamGroup.channel, "连上后等多久算 silent ms", 1500, 200...8000,
