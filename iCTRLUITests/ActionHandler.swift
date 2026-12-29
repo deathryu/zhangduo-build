@@ -4710,7 +4710,18 @@ class ActionHandler {
                 // on every app whose list behaves normally this is also COMPLETE
                 // (verified at 6-8 pages of scroll in RED/GitHub/JD: identical
                 // visible labels to an unbounded read, half the time).
-                if let first = attempt(Self.childrenLadder[0]) {
+                if var first = attempt(Self.childrenLadder[0]) {
+                    // Home screen: the first snapshot of SpringBoard comes back
+                    // incomplete — 4 nodes, 39-56ms, whether the child cap is 50
+                    // or 800. The cap is not the lever (800 was no better than
+                    // 50); the ladder in 1.0.5 was, because it re-fetched at every
+                    // rung and a later fetch returned the whole page. Take one
+                    // more fetch at the SAME cap and keep the larger tree.
+                    if isHomeScreen, first.nodes < 12, let again = attempt(Self.childrenLadder[0]),
+                       again.nodes > first.nodes {
+                        ladderSteps.append("home-refetch \(first.nodes)→\(again.nodes)")
+                        first = again
+                    }
                     chosen = first
                     usedChildren = Self.childrenLadder[0]
                     let coverage = visibleLabelledCoverage(first.body)
@@ -4993,6 +5004,26 @@ class ActionHandler {
             "to drop accumulated rows."
         hint = limits + " " + hint
 
+        // The tree is in hand; these two probes are optional and must not hold
+        // the reply hostage.
+        let extraDeadline = nowMonotonic + 1.5
+        var scrollPosValue: JSONValue = .null
+        if !isHomeScreen, nowMonotonic < extraDeadline,
+           !(inspectedBundleId.map { isSlowTree($0) || justLaunched($0)
+                || (scrollPositionCost[$0].map { nowMonotonic - $0.at < 120 && $0.s > 0.8 } ?? false) } == true),
+           let v = timedLap("scroll_position", { () -> [String: JSONValue]? in
+                let t = nowMonotonic
+                let out = scrollPosition()
+                if let bid = inspectedBundleId { scrollPositionCost[bid] = (nowMonotonic - t, nowMonotonic) }
+                return out
+           }) {
+            scrollPosValue = .object(v)
+        }
+        var keyboardValue: JSONValue = .object(["visible": .bool(false)])
+        if !isHomeScreen, nowMonotonic < extraDeadline {
+            keyboardValue = timedLap("keyboard") { keyboardState(body: rawBoundedBody) }
+        }
+
         var result: [String: JSONValue] = [
             "format": .string("text"),
             "source": .string(body),
@@ -5035,25 +5066,16 @@ class ActionHandler {
                 ])
                 : Self.screenChannel(visibleLabelledCoverage(body),
                                      textItems: Self.contentTextCount(body, height: pointSize.height)),
-            // Where this read sits in the list, so a caller can tell "more below"
-            // from "already at the bottom" without scrolling to find out.
-            // Another walk of the app; skipped while its tree is slow.
-            // And within 10s of a launch: the app is still starting, and each
-            // extra walk can cost several times the read itself.
-            "scroll_position": (inspectedBundleId.map { isSlowTree($0) || justLaunched($0)
-                || (scrollPositionCost[$0].map { nowMonotonic - $0.at < 120 && $0.s > 0.8 } ?? false) } == true
-                ? nil : timedLap("scroll_position") { () -> [String: JSONValue]? in
-                    let t = nowMonotonic
-                    let v = scrollPosition()
-                    if let bid = inspectedBundleId { scrollPositionCost[bid] = (nowMonotonic - t, nowMonotonic) }
-                    return v
-                })
-                .map { JSONValue.object($0) } ?? .null,
-            // A keyboard appearing shifts the whole layout up, which silently
-            // invalidates any coordinate read before it — the reported failure
-            // was a send button that moved ~50pt between the read and the tap.
-            // Reporting the occluded band lets a caller notice that itself.
-            "keyboard": timedLap("keyboard") { keyboardState(body: rawBoundedBody) },
+            // Where this read sits in the list, and whether a keyboard is up.
+            // Both are optional extras on a reply that already holds a good
+            // tree, and both were costed after the fact: a read measured 25s
+            // with a 56ms fetch and nothing in slow_parts, because scroll_position
+            // snapshots the whole app again at 4000 elements and keyboard asks a
+            // live question — neither inside a timedLap that could report it.
+            // They are skipped on a home screen (nothing to scroll, no keyboard)
+            // and otherwise capped by a 1.5s budget.
+            "scroll_position": scrollPosValue,
+            "keyboard": keyboardValue,
             // Which channel produced the tree. NOT named "source": that key is
             // already the tree TEXT in this same dictionary, and a duplicate key
             // in a Swift dictionary literal is a runtime trap — it crashed the
