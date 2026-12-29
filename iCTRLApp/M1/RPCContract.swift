@@ -28,7 +28,13 @@ enum ZD {
         static let y = "y"
         static let maxDepth = "max_depth"
         static let maxElements = "max_elements"
+        static let bundleId = "bundle_id"
     }
+
+    /// The home screen's own process: what `home` leaves in front, and the one
+    /// app that is always readable there. The runner resolves it too, but on
+    /// iOS 27 that resolution can come back empty — so the console names it.
+    static let springBoard = "com.apple.springboard"
 
     /// Where a capability was actually served from. The console prefers the
     /// host process for anything the host can do itself (it is the app in

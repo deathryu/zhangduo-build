@@ -198,6 +198,16 @@ class ActionHandler {
             if let bid = ForegroundApp.currentBundleID(), !bid.isEmpty { currentBundleIDMisses = 0; return bid }
             currentBundleIDMisses += 1
         }
+        // One question instead of the sweep below. On iOS 27 both private
+        // lookups this relied on are dead: currentBundleID is always nil and
+        // frontmostPID is 0, so the pid never matched SpringBoard and the
+        // fallback asked every recent app plus the whole built-in catalog "are
+        // you in front?" — ~11s per read on the home screen, all answering no.
+        // SpringBoard is what is in front there and XCTest always tracks it,
+        // so its state answers the same question in milliseconds.
+        if ForegroundApp.appState(forBundleID: "com.apple.springboard") == AppState.foreground.rawValue {
+            return "com.apple.springboard"
+        }
         let pid = ForegroundApp.frontmostPID()
         guard pid > 0 else { return nil }
         let springboard = "com.apple.springboard"
@@ -225,7 +235,11 @@ class ActionHandler {
             // Not learned: the pid is still unnamed.
             return recentApps.first(where: up.contains) ?? up.first
         }
+        // Bounded: when the answer is "no one", this loop is pure cost, and the
+        // caller pays it on every read. 1.5s is enough to ask ~30 apps.
+        let probeDeadline = nowMonotonic + 1.5
         for b in candidates.prefix(30) where b != springboard {
+            if nowMonotonic > probeDeadline { break }
             if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground {
                 frontByPID[pid] = b
                 return b
@@ -240,7 +254,12 @@ class ActionHandler {
         var tried = Set(candidates.prefix(30))
         var more: [String] = AppMemory.shared.openedApps().compactMap { $0["bundle_id"] as? String }
         more += Self.builtInApps.compactMap { $0["bundle_id"] }
+        let catalogDeadline = nowMonotonic + 2.0
         for b in more where b != springboard && tried.insert(b).inserted {
+            if nowMonotonic > catalogDeadline {
+                iCTRLUITests.logBuffer.append("🔍 front-app sweep cut off at 2s — answer unknown")
+                break
+            }
             if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground {
                 frontByPID[pid] = b
                 iCTRLUITests.logBuffer.append(String(format: "🔍 front app %@ found by asking known apps (%.0fms)",
@@ -4490,8 +4509,14 @@ class ActionHandler {
         if let bundleId = inspectedBundleId {
             target = XCUIApplication(bundleIdentifier: bundleId)
         } else {
-            // Last resort: SpringBoard (only system UI — warn the caller).
-            target = app
+            // SpringBoard, not `app`. `app` is the application this runner was
+            // launched against — 掌舵 — so when the front app could not be
+            // resolved this silently returned the CONTROLLER'S OWN tree: four
+            // nodes (its window and a few labels) that read exactly like "the
+            // home screen has four elements". A wrong tree that looks plausible
+            // is worse than a slow one. SpringBoard is the only defensible guess
+            // here, and the reply says the guess was made.
+            target = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         }
 
         if let err = Self.snapshotPrecheck(bundleId: inspectedBundleId, action: "read the view tree",
@@ -4946,6 +4971,10 @@ class ActionHandler {
             "format": .string("text"),
             "source": .string(body),
             "truncated": .bool(truncated),
+            // Which process this tree came from, and whether that had to be
+            // guessed. Without it a 4-node reply is indistinguishable from a
+            // genuinely sparse screen.
+            "bundle_id_resolved": .string(inspectedBundleId ?? "com.apple.springboard (inferred)"),
             "total_returned": .int(count),
             "coordinate_space": .string("points"),
             "hint": .string(hint),

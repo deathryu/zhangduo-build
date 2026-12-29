@@ -103,17 +103,36 @@ final class ConsoleFlow: ObservableObject {
         clock = CFAbsoluteTimeGetCurrent()
         for attempt in 1...2 {
             do {
+                // Ask for SpringBoard by name. After `home` that IS the front
+                // app; leaving it to the runner's foreground resolution is what
+                // produced a 4-node tree, because on iOS 27 that resolution can
+                // fail and the runner then read its own host app instead.
                 snapshot = try await client.call(
                     ZD.Method.pageSource,
-                    [ZD.Param.maxDepth: 24, ZD.Param.maxElements: 400],
+                    [ZD.Param.maxDepth: 12,
+                     ZD.Param.maxElements: 400,
+                     ZD.Param.bundleId: ZD.springBoard],
                     timeout: 20
                 )
                 let nodes = ZDTree.countNodes(in: snapshot)
                 if nodes >= 8 || attempt == 2 {
                     let suffix = attempt > 1 ? "（第二次回主屏后又读了一次）" : ""
-                    record(.read, .pass("读到 \(nodes) 个节点\(suffix)。",
+                    // What was actually read, and where the time went: a sparse
+                    // tree means two very different things depending on whether
+                    // the fetch was bounded or fell back to a full snapshot.
+                    var detail: [String: Any] = ["nodes": nodes, "attempt": attempt]
+                    if let from = snapshot["bundle_id_resolved"] as? String { detail["read"] = from }
+                    if let path = snapshot["snapshot_path"] as? String { detail["path"] = path }
+                    if let timing = snapshot["timing"] as? [String: Any] {
+                        // NSNumber, not Int: these come out of a decoded JSON dict.
+                        if let fetch = timing["fetch_ms"] as? NSNumber { detail["fetch_ms"] = fetch.intValue }
+                        if let render = timing["render_ms"] as? NSNumber { detail["render_ms"] = render.intValue }
+                    }
+                    let path = (detail["path"] as? String) ?? "?"
+                    let fetch = (detail["fetch_ms"] as? Int).map { "，取树 \($0)ms" } ?? ""
+                    record(.read, .pass("读到 \(nodes) 个节点\(suffix)（\(path)\(fetch)）。",
                                         backend: .runner,
-                                        detail: ["nodes": nodes, "attempt": attempt]),
+                                        detail: detail),
                            elapsed: lap())
                     break
                 }
