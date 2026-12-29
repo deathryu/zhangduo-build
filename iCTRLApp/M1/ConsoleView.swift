@@ -255,9 +255,20 @@ struct ConsoleView: View {
             HStack {
                 Text("目标标签")
                 Spacer()
-                TextField("设置", text: $flow.targetLabel)
+                TextField("留空＝自动", text: $flow.targetLabel)
                     .multilineTextAlignment(.trailing)
-                    .frame(maxWidth: 160)
+                    .frame(maxWidth: 150)
+                // Typing appends to whatever is there; without a clear button the
+                // only way to retarget was to select-all by hand.
+                if !flow.targetLabel.isEmpty {
+                    Button {
+                        flow.targetLabel = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             HStack {
@@ -298,7 +309,7 @@ struct ConsoleView: View {
         } header: {
             Text("端到端 · \(flow.summary)")
         } footer: {
-            Text("回主屏 → 压暗 → 读屏 → 定位 → 点击 → 常亮 → 恢复。第一步由 Runner 按 Home 回主屏：读屏读的是前台 App，人在本页面点按钮时前台就是它自己，树里只有这一屏的控件，永远找不到「设置」。目标标签填主屏图标名（「设置」「相机」这类），不是 App 内的标题。恢复步无条件执行，中途失败也会把亮度与常亮还原。")
+            Text("回主屏 → 压暗 → 读屏 → 定位 → 点击 → 常亮 → 恢复。第一步由 Runner 按 Home 回主屏：读屏读的是前台 App，人在本页面点按钮时前台就是它自己。目标标签填主屏图标名（「设置」「相机」这类），不是 App 内的标题；留空则由程序挑一个——优先设置、相机、照片这类，跳过删除、卸载之类。主屏停在 App 资源库页或文件夹里也能跑：那次读屏节点太少会自动再回一次主屏重读。恢复步无条件执行，中途失败也会把亮度与常亮还原。")
         }
     }
 

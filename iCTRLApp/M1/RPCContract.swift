@@ -143,6 +143,40 @@ enum ZDTree {
         return out
     }
 
+    /// The same pool as `candidateLabels`, with coordinates attached: the flow
+    /// picks from these when no target label is given.
+    static func candidateHits(in value: Any, limit: Int = 40) -> [Hit] {
+        var out: [Hit] = []
+        var seen = Set<String>()
+        collectHits(value, depth: 0, limit: limit, seen: &seen, into: &out)
+        return out
+    }
+
+    private static func collectHits(_ value: Any, depth: Int, limit: Int,
+                                    seen: inout Set<String>, into out: inout [Hit]) {
+        guard depth < 64, out.count < limit else { return }
+        if let dict = value as? [String: Any] {
+            let label = (dict.zdString("label")
+                         ?? dict.zdString("name")
+                         ?? dict.zdString("text")
+                         ?? dict.zdString("value")
+                         ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty, label.count <= 40, let p = point(of: dict),
+               seen.insert(label).inserted {
+                out.append(Hit(label: label, x: p.0, y: p.1, source: dict))
+            }
+            for key in dict.keys.sorted() {
+                if let child = dict[key] {
+                    collectHits(child, depth: depth + 1, limit: limit, seen: &seen, into: &out)
+                }
+            }
+        } else if let array = value as? [Any] {
+            for item in array {
+                collectHits(item, depth: depth + 1, limit: limit, seen: &seen, into: &out)
+            }
+        }
+    }
+
     private static func collect(_ value: Any, depth: Int, limit: Int,
                                 seen: inout Set<String>, into out: inout [String]) {
         guard depth < 64, out.count < limit else { return }

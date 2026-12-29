@@ -44,7 +44,20 @@ final class ConsoleFlow: ObservableObject {
     /// Element to look for in the dumped tree — a home screen icon name ("设置"
     /// is what iOS labels the Settings icon, not the app's own title). The run
     /// presses home first, so the tree it searches is the home screen.
-    @Published var targetLabel: String = "设置"
+    ///
+    /// Empty means "pick something": the home screen this flow lands on may have
+    /// no 设置 icon at all (App Library page, a folder left open), and a run that
+    /// fails because of which page the phone happened to be on tells you nothing
+    /// about the channel.
+    @Published var targetLabel: String = ""
+
+    /// Icon names worth preferring when picking automatically, in order.
+    private static let preferredLabels = ["设置", "相机", "照片", "时钟", "日历",
+                                         "地图", "天气", "备忘录", "提醒事项", "计算器"]
+    /// Never tap these on the way through: the run is meant to open something,
+    /// not to uninstall it.
+    private static let bannedWords = ["删除", "卸载", "抹掉", "重设", "登出",
+                                      "退出", "购买", "取消", "关闭", "停用"]
 
     func reset() {
         steps = []
@@ -82,35 +95,72 @@ final class ConsoleFlow: ObservableObject {
         // 2 — dim (host)
         record(.dim, caps.setBrightness(dimLevel), elapsed: lap())
 
-        // 3 — read the screen (runner)
+        // 3 — read the screen (runner). A handful of nodes means the app we
+        // were in never left the front — a folder still open, or the App Library
+        // page (which has icons, just not the one asked for). One more Home and a
+        // second read is cheap; asking the user to fix their home screen is not.
         var snapshot: [String: Any] = [:]
         clock = CFAbsoluteTimeGetCurrent()
-        do {
-            snapshot = try await client.call(
-                ZD.Method.pageSource,
-                [ZD.Param.maxDepth: 24, ZD.Param.maxElements: 400],
-                timeout: 20
-            )
-            let nodes = ZDTree.countNodes(in: snapshot)
-            record(.read, .pass("读到 \(nodes) 个节点。", backend: .runner, detail: ["nodes": nodes]), elapsed: lap())
-        } catch {
-            record(.read, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
+        for attempt in 1...2 {
+            do {
+                snapshot = try await client.call(
+                    ZD.Method.pageSource,
+                    [ZD.Param.maxDepth: 24, ZD.Param.maxElements: 400],
+                    timeout: 20
+                )
+                let nodes = ZDTree.countNodes(in: snapshot)
+                if nodes >= 8 || attempt == 2 {
+                    let suffix = attempt > 1 ? "（第二次回主屏后又读了一次）" : ""
+                    record(.read, .pass("读到 \(nodes) 个节点\(suffix)。",
+                                        backend: .runner,
+                                        detail: ["nodes": nodes, "attempt": attempt]),
+                           elapsed: lap())
+                    break
+                }
+                _ = try? await client.call(ZD.Method.home, timeout: 10)
+                try? await Task.sleep(nanoseconds: 700_000_000)
+            } catch {
+                record(.read, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
+                break
+            }
         }
 
         // 4 — locate (pure local work on the reply)
         clock = CFAbsoluteTimeGetCurrent()
         var hit: ZDTree.Hit?
+        let wanted = targetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         if snapshot.isEmpty {
             record(.locate, .fail("没有读屏结果，无法定位。", backend: .runner), elapsed: lap())
-        } else if let found = ZDTree.firstNode(label: targetLabel, in: snapshot) {
+        } else if !wanted.isEmpty, let found = ZDTree.firstNode(label: wanted, in: snapshot) {
             hit = found
             record(.locate,
                    .pass("命中「\(found.label)」中心 (\(Int(found.x)), \(Int(found.y)))。",
                        backend: .runner,
                        detail: ["x": found.x, "y": found.y, "label": found.label]),
                    elapsed: lap())
+        } else if wanted.isEmpty {
+            // No target given: take a real element off this screen rather than
+            // fail over which page the phone was on.
+            let pool = ZDTree.candidateHits(in: snapshot, limit: 40).filter { candidate in
+                !Self.bannedWords.contains { candidate.label.contains($0) }
+            }
+            let picked = pool.first { candidate in
+                Self.preferredLabels.contains { candidate.label.contains($0) }
+            } ?? pool.first
+            if let found = picked {
+                hit = found
+                record(.locate,
+                       .pass("未指定目标，自动选中「\(found.label)」中心 (\(Int(found.x)), \(Int(found.y)))。",
+                           backend: .runner,
+                           detail: ["x": found.x, "y": found.y, "label": found.label, "auto": true]),
+                       elapsed: lap())
+            } else {
+                record(.locate, .fail("目标留空，这次读屏里也没有可点的元素（\(ZDTree.countNodes(in: snapshot)) 个节点）。",
+                                      backend: .runner),
+                       elapsed: lap())
+            }
         } else {
-            var why = "读屏结果里没有标签含「\(targetLabel)」的可点击元素。"
+            var why = "读屏结果里没有标签含「\(wanted)」的可点击元素。把目标留空可自动选一个。"
             let names = ZDTree.candidateLabels(in: snapshot, limit: 10)
             if names.isEmpty {
                 why += " 这次一个带坐标的元素都没读到，前台可能不是主屏或读屏被拒。"
