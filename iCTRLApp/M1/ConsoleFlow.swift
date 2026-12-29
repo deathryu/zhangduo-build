@@ -110,10 +110,12 @@ final class ConsoleFlow: ObservableObject {
             record(.home, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
         }
 
-        // 2 — dim (host)
-        record(.dim, caps.setBrightness(dimLevel), elapsed: lap())
-
-        // 3 — read the screen (runner). A handful of nodes means the app we
+        // 2 — read the screen (runner). Dim used to sit right here, and that
+        // was the whole bug: set_brightness is a host call, so it pulls this
+        // console back to the front, and the read that followed described the
+        // console — 86 nodes and 33 OCR lines of its own instructions, with a
+        // console sentence chosen as the tappable element. Dim now runs after
+        // the tap (step 5). A handful of nodes means the app we
         // were in never left the front — a folder still open, or the App Library
         // page (which has icons, just not the one asked for). One more Home and a
         // second read is cheap; asking the user to fix their home screen is not.
@@ -241,7 +243,7 @@ final class ConsoleFlow: ObservableObject {
             }
         }
 
-        // 4 — locate (pure local work on the reply)
+        // 3 — locate (pure local work on the reply)
         clock = CFAbsoluteTimeGetCurrent()
         var hit: ZDTree.Hit?
         let wanted = targetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -257,10 +259,18 @@ final class ConsoleFlow: ObservableObject {
         } else if wanted.isEmpty {
             // No target given: take a real element off this screen rather than
             // fail over which page the phone was on.
+            // A home screen read should only ever offer app names. If the flow
+            // ever runs while this console is in front again, sentences like
+            // "未指定目标，自动选中…" must not become the tap target: app names are
+            // short and carry no sentence punctuation.
+            let homeRead = (snapshot["bundle_id_resolved"] as? String) == ZD.springBoard
             let pool = ZDTree.candidateHits(in: snapshot, limit: 60).filter { candidate in
                 candidate.y > Self.statusBarBottom
                     && !Self.looksLikeChrome(candidate.label)
                     && !Self.bannedWords.contains { candidate.label.contains($0) }
+                    && (!homeRead || (candidate.label.count <= 12
+                        && !candidate.label.contains("，")
+                        && !candidate.label.contains("。")))
             }
             // An icon is what a home screen is made of; the type is the runner's
             // own classification, so this is not a guess about labels.
@@ -292,7 +302,7 @@ final class ConsoleFlow: ObservableObject {
             record(.locate, .fail(why, backend: .runner), elapsed: lap())
         }
 
-        // 5 — tap (runner)
+        // 4 — tap (runner)
         clock = CFAbsoluteTimeGetCurrent()
         if let target = hit {
             do {
@@ -325,6 +335,10 @@ final class ConsoleFlow: ObservableObject {
         } else {
             record(.tap, .fail("跳过：第 3 步没有可点击目标。", backend: .runner), elapsed: lap())
         }
+
+        // 5 — dim (host). Deliberately after the tap: see step 2.
+        clock = CFAbsoluteTimeGetCurrent()
+        record(.dim, caps.setBrightness(dimLevel), elapsed: lap())
 
         // 6 — keep awake (host; the runner cannot, see A3)
         clock = CFAbsoluteTimeGetCurrent()
