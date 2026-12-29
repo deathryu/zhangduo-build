@@ -117,32 +117,43 @@ final class ConsoleFlow: ObservableObject {
         // were in never left the front — a folder still open, or the App Library
         // page (which has icons, just not the one asked for). One more Home and a
         // second read is cheap; asking the user to fix their home screen is not.
+        // Read from UserDefaults at the start of every run: the console's
+        // 「读屏调参」 section writes them, so a changed parameter applies to the
+        // next press of the button instead of the next build.
+        let cfg = ZD.ReadConfig.load()
+        var readParams: [String: Any] = [
+            ZD.Param.maxDepth: cfg.maxDepth,
+            ZD.Param.maxElements: cfg.maxElements,
+            ZD.Param.bundleId: cfg.bundleId,
+            ZD.Param.minNodes: cfg.minNodes,
+        ]
+        if cfg.maxChildren > 0 { readParams[ZD.Param.maxChildren] = cfg.maxChildren }
+        if cfg.visibleOnly { readParams[ZD.Param.visibleOnly] = true }
+        if cfg.skipProbes { readParams[ZD.Param.skipProbes] = true }
+
         var snapshot: [String: Any] = [:]
         clock = CFAbsoluteTimeGetCurrent()
         // The home transition is an animation; reading through it returns the
         // previous page's tree (four nodes, the app we just left). Waiting costs
         // less than a second, a re-read costs a lot more.
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        for attempt in 1...2 {
+        try? await Task.sleep(nanoseconds: UInt64(max(0, cfg.settleMs)) * 1_000_000)
+        for attempt in 1...max(1, cfg.attempts) {
             do {
                 // Ask for SpringBoard by name. After `home` that IS the front
                 // app; leaving it to the runner's foreground resolution is what
                 // produced a 4-node tree, because on iOS 27 that resolution can
                 // fail and the runner then read its own host app instead.
-                // No max_children from here. 1.0.6 pinned 800 to skip the
-                // runner's coverage ladder and the private AX request answered
-                // with a root of four children — the icons were gone. The runner
-                // now pins 50 for SpringBoard itself, and skips the widening
-                // steps there.
+                // Every value here comes from 「读屏调参」. max_children 0 is
+                // deliberately absent: the runner decides (50 for SpringBoard).
+                // 1.0.6 sent 800 and the private AX request answered with a root
+                // of four children, so a hard-coded value is not a safe default.
                 snapshot = try await client.call(
                     ZD.Method.pageSource,
-                    [ZD.Param.maxDepth: 12,
-                     ZD.Param.maxElements: 400,
-                     ZD.Param.bundleId: ZD.springBoard],
+                    readParams,
                     timeout: 20
                 )
                 let nodes = ZDTree.countNodes(in: snapshot)
-                if nodes >= 8 || attempt == 2 {
+                if nodes >= 8 || attempt == max(1, cfg.attempts) {
                     let suffix = attempt > 1 ? "（第二次回主屏后又读了一次）" : ""
                     // What was actually read, and where the time went: a sparse
                     // tree means two very different things depending on whether
@@ -154,6 +165,12 @@ final class ConsoleFlow: ObservableObject {
                         // NSNumber, not Int: these come out of a decoded JSON dict.
                         if let fetch = timing["fetch_ms"] as? NSNumber { detail["fetch_ms"] = fetch.intValue }
                         if let render = timing["render_ms"] as? NSNumber { detail["render_ms"] = render.intValue }
+                    }
+                    if cfg.dumpSource, let tree = snapshot["source"] as? String, !tree.isEmpty {
+                        // What the tree actually looked like. A four-node reply
+                        // is only diagnosable if you can see the four nodes.
+                        detail["tree_head"] = String(tree.prefix(600))
+                            .replacingOccurrences(of: "\n", with: " │ ")
                     }
                     let path = (detail["path"] as? String) ?? "?"
                     var cost = (detail["fetch_ms"] as? Int).map { "取树 \($0)ms" } ?? ""
@@ -170,7 +187,7 @@ final class ConsoleFlow: ObservableObject {
                 // Wait for the page instead of pressing Home again: Home
                 // restarts the very animation we just waited out, and a read
                 // through it returns the previous page's four nodes.
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(max(0, cfg.retryMs)) * 1_000_000)
             } catch {
                 record(.read, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
                 break

@@ -4717,7 +4717,7 @@ class ActionHandler {
                     // 50); the ladder in 1.0.5 was, because it re-fetched at every
                     // rung and a later fetch returned the whole page. Take one
                     // more fetch at the SAME cap and keep the larger tree.
-                    if isHomeScreen, first.nodes < 12, let again = attempt(Self.childrenLadder[0]),
+                    if isHomeScreen, first.nodes < (cmd.minNodes ?? 12), let again = attempt(Self.childrenLadder[0]),
                        again.nodes > first.nodes {
                         ladderSteps.append("home-refetch \(first.nodes)→\(again.nodes)")
                         first = again
@@ -5006,9 +5006,10 @@ class ActionHandler {
 
         // The tree is in hand; these two probes are optional and must not hold
         // the reply hostage.
+        let skipProbes = cmd.skipProbes == true
         let extraDeadline = nowMonotonic + 1.5
         var scrollPosValue: JSONValue = .null
-        if !isHomeScreen, nowMonotonic < extraDeadline,
+        if !isHomeScreen, !skipProbes, nowMonotonic < extraDeadline,
            !(inspectedBundleId.map { isSlowTree($0) || justLaunched($0)
                 || (scrollPositionCost[$0].map { nowMonotonic - $0.at < 120 && $0.s > 0.8 } ?? false) } == true),
            let v = timedLap("scroll_position", { () -> [String: JSONValue]? in
@@ -5020,7 +5021,7 @@ class ActionHandler {
             scrollPosValue = .object(v)
         }
         var keyboardValue: JSONValue = .object(["visible": .bool(false)])
-        if !isHomeScreen, nowMonotonic < extraDeadline {
+        if !isHomeScreen, !skipProbes, nowMonotonic < extraDeadline {
             keyboardValue = timedLap("keyboard") { keyboardState(body: rawBoundedBody) }
         }
 

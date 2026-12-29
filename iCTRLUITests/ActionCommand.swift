@@ -37,6 +37,8 @@ struct ActionCommand {
     var includeOverlays: Bool?
     var visibleOnly: Bool?
     var maxChildren: Int?
+    var skipProbes: Bool?
+    var minNodes: Int?
     // screenshot encoding
     var format: String?
     var quality: Double?
@@ -96,6 +98,8 @@ struct ActionCommand {
         self.maxElements = params?["max_elements"]?.intValue
         self.visibleOnly = params?["visible_only"]?.boolValue
         self.maxChildren = params?["max_children"]?.intValue
+        self.skipProbes = params?["skip_probes"]?.boolValue
+        self.minNodes = params?["min_nodes"]?.intValue
         // filter can be a nested object {type,label,text} or top-level keys.
         let filter = params?["filter"]?.objectValue
         self.filterType = filter?["type"]?.stringValue ?? params?["filter_type"]?.stringValue

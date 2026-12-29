@@ -30,12 +30,65 @@ enum ZD {
         static let maxElements = "max_elements"
         static let bundleId = "bundle_id"
         static let maxChildren = "max_children"
+        static let visibleOnly = "visible_only"
+        static let skipProbes = "skip_probes"
+        static let minNodes = "min_nodes"
     }
 
     /// The home screen's own process: what `home` leaves in front, and the one
     /// app that is always readable there. The runner resolves it too, but on
     /// iOS 27 that resolution can come back empty — so the console names it.
     static let springBoard = "com.apple.springboard"
+
+    /// Everything one read needs, adjustable at runtime.
+    ///
+    /// Six builds went into guessing these one at a time — the child cap, the
+    /// depth, the retry count, the waits, whether the optional probes run — and
+    /// each guess cost a CI run, three IPAs and a reinstall. They are plain
+    /// request parameters, so they belong in the console, not in the binary.
+    /// Stored in UserDefaults under `read_*`; the console's 「读屏调参」 section
+    /// writes them through @AppStorage and the flow reads them per run.
+    struct ReadConfig {
+        var bundleId = ZD.springBoard
+        var maxDepth = 12
+        var maxElements = 400
+        /// 0 = let the runner decide (it pins 50 for SpringBoard).
+        var maxChildren = 0
+        /// Fewer nodes than this is a suspect tree: fetch again, keep the larger.
+        var minNodes = 12
+        /// How many times one read may ask. 1 disables the retry entirely.
+        var attempts = 2
+        var settleMs = 500
+        var retryMs = 1200
+        var visibleOnly = false
+        var skipProbes = true
+        var dumpSource = false
+
+        static func load(_ defaults: UserDefaults = .standard) -> ReadConfig {
+            var c = ReadConfig()
+            if let bid = defaults.string(forKey: "read_bundle_id"), !bid.isEmpty { c.bundleId = bid }
+            func number(_ key: String, _ fallback: Int) -> Int {
+                defaults.object(forKey: key) == nil ? fallback : defaults.integer(forKey: key)
+            }
+            c.maxDepth = number("read_max_depth", c.maxDepth)
+            c.maxElements = number("read_max_elements", c.maxElements)
+            c.maxChildren = number("read_max_children", c.maxChildren)
+            c.minNodes = number("read_min_nodes", c.minNodes)
+            c.attempts = number("read_attempts", c.attempts)
+            c.settleMs = number("read_settle_ms", c.settleMs)
+            c.retryMs = number("read_retry_ms", c.retryMs)
+            if defaults.object(forKey: "read_visible_only") != nil {
+                c.visibleOnly = defaults.bool(forKey: "read_visible_only")
+            }
+            if defaults.object(forKey: "read_skip_probes") != nil {
+                c.skipProbes = defaults.bool(forKey: "read_skip_probes")
+            }
+            if defaults.object(forKey: "read_dump_source") != nil {
+                c.dumpSource = defaults.bool(forKey: "read_dump_source")
+            }
+            return c
+        }
+    }
 
     /// Where a capability was actually served from. The console prefers the
     /// host process for anything the host can do itself (it is the app in

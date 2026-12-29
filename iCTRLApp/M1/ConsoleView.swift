@@ -21,6 +21,20 @@ struct ConsoleView: View {
     @State private var banner: String?
     @State private var clipboardText: String?
 
+    // Read tuning. Same keys ZD.ReadConfig.load() reads, so a change here is
+    // live on the next run — no rebuild, no reinstall.
+    @AppStorage("read_bundle_id") private var readBundleId = "com.apple.springboard"
+    @AppStorage("read_max_depth") private var readMaxDepth = 12
+    @AppStorage("read_max_elements") private var readMaxElements = 400
+    @AppStorage("read_max_children") private var readMaxChildren = 0
+    @AppStorage("read_min_nodes") private var readMinNodes = 12
+    @AppStorage("read_attempts") private var readAttempts = 2
+    @AppStorage("read_settle_ms") private var readSettleMs = 500
+    @AppStorage("read_retry_ms") private var readRetryMs = 1200
+    @AppStorage("read_visible_only") private var readVisibleOnly = false
+    @AppStorage("read_skip_probes") private var readSkipProbes = true
+    @AppStorage("read_dump_source") private var readDumpSource = false
+
     var body: some View {
         Form {
             if let bannerText = banner {
@@ -37,6 +51,7 @@ struct ConsoleView: View {
             awakeSection
             clipboardSection
             flowSection
+            readTuningSection
         }
         .navigationTitle("掌舵控制台")
         .navigationBarTitleDisplayMode(.inline)
@@ -245,6 +260,41 @@ struct ConsoleView: View {
             Text("剪贴板")
         } footer: {
             Text("从本进程读，iOS 可能弹一次「允许粘贴」；Runner 侧同名能力留给通道 A。")
+        }
+    }
+
+    // MARK: - Read tuning
+
+    /// These are ordinary request parameters. Six builds were spent guessing
+    /// them one at a time — child cap, depth, retry count, waits, which probes
+    /// run — and every guess cost a CI run plus three reinstalls. Adjustable
+    /// here, they cost one tap.
+    private var readTuningSection: some View {
+        Section {
+            DisclosureGroup("读屏调参") {
+                HStack {
+                    Text("bundle_id")
+                    Spacer()
+                    TextField("com.apple.springboard", text: $readBundleId)
+                        .multilineTextAlignment(.trailing)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.footnote.monospaced())
+                }
+                Stepper("max_depth：\(readMaxDepth)", value: $readMaxDepth, in: 4...40)
+                Stepper("max_elements：\(readMaxElements)", value: $readMaxElements, in: 100...4000, step: 100)
+                Stepper("max_children：\(readMaxChildren == 0 ? "自动" : String(readMaxChildren))",
+                        value: $readMaxChildren, in: 0...2000, step: 50)
+                Stepper("节点下限，低于则重取：\(readMinNodes)", value: $readMinNodes, in: 0...60)
+                Stepper("最多读几次：\(readAttempts)", value: $readAttempts, in: 1...4)
+                Stepper("读前等待：\(readSettleMs) ms", value: $readSettleMs, in: 0...3000, step: 100)
+                Stepper("重试等待：\(readRetryMs) ms", value: $readRetryMs, in: 0...5000, step: 100)
+                Toggle("只读屏幕内（visible_only）", isOn: $readVisibleOnly)
+                Toggle("跳过 scroll_position / keyboard 探测", isOn: $readSkipProbes)
+                Toggle("结果里附读屏原文（前 600 字）", isOn: $readDumpSource)
+            }
+        } footer: {
+            Text("直接进 page_source 请求，改完点「跑一遍端到端」就生效，不用重装。max_children 填 0 表示交给 Runner 自己定（SpringBoard 用 50；1.0.6 试过 800，私有接口返回的是一棵只剩 4 个节点的树）。")
         }
     }
 
