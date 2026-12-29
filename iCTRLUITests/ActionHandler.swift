@@ -5053,6 +5053,8 @@ class ActionHandler {
             let icons = target.icons.allElementsBoundByIndex
             probe["icons"] = .int(icons.count)
             probe["icon_labels"] = .array(icons.prefix(16).map { .string($0.label) })
+            // The snapshot path reports nil here by construction, so -1 said
+            // nothing. Count the tree we actually rendered instead.
             var snapNodes = -1
             if let snap = appSnap {
                 var stack: [XCUIElementSnapshot] = [snap]
@@ -5064,6 +5066,42 @@ class ActionHandler {
                 snapNodes = n
             }
             probe["snap_nodes"] = .int(snapNodes)
+            probe["rendered_nodes"] = .int(count)
+            // The query layer is the one that answered with 15 windows, so ask
+            // it directly how much it can see. Each of these is a separate AX
+            // round trip — timed individually so a slow one is obvious rather
+            // than a mystery timeout.
+            let qStart = nowMonotonic
+            let qIcons = target.icons.count
+            probe["q_icons"] = .int(qIcons)
+            let qButtons = target.buttons.count
+            probe["q_buttons"] = .int(qButtons)
+            let qCells = target.cells.count
+            probe["q_cells"] = .int(qCells)
+            let qTexts = target.staticTexts.count
+            probe["q_texts"] = .int(qTexts)
+            probe["q_ms"] = .int(Int((nowMonotonic - qStart) * 1000))
+            // Whatever type the home screen's icons actually are, their labels
+            // are the payoff: names mean location and tapping work again
+            // without any snapshot at all.
+            var labels: [JSONValue] = []
+            if qButtons > 0, qButtons <= 400 {
+                let t = nowMonotonic
+                for e in target.buttons.allElementsBoundByIndex.prefix(20) {
+                    let l = e.label
+                    if !l.isEmpty { labels.append(.string(l)) }
+                }
+                probe["button_label_ms"] = .int(Int((nowMonotonic - t) * 1000))
+            }
+            if labels.isEmpty, qCells > 0, qCells <= 400 {
+                let t = nowMonotonic
+                for e in target.cells.allElementsBoundByIndex.prefix(20) {
+                    let l = e.label
+                    if !l.isEmpty { labels.append(.string(l)) }
+                }
+                probe["cell_label_ms"] = .int(Int((nowMonotonic - t) * 1000))
+            }
+            probe["labels"] = .array(labels)
             probe["tree_chars"] = .int(body.count)
             probe["probe_ms"] = .int(Int((nowMonotonic - pt) * 1000))
         }

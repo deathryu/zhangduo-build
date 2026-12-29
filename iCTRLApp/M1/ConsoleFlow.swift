@@ -206,6 +206,20 @@ final class ConsoleFlow: ObservableObject {
                             text += "；窗口框：\(joined)"
                         }
                         record(.read, .pass(text, backend: .runner, detail: ["probe": probe]), elapsed: 0)
+                        if let names = probe["labels"] as? [Any], !names.isEmpty {
+                            let joined = names.compactMap { $0 as? String }.prefix(18).joined(separator: "、")
+                            record(.read, .pass("取到的可点名称：\(joined)", backend: .runner, detail: [:]), elapsed: 0)
+                        }
+                    }
+                    // The tree itself. Outcome.detail is a dictionary the view
+                    // never renders — Step.detail is the String it does, which
+                    // is why 「结果附读屏原文」 has been silent for three builds.
+                    if cfg.dumpSource, let tree = snapshot["source"] as? String, !tree.isEmpty {
+                        let keep = min(tree.count, 2500)
+                        let head = String(tree.prefix(keep))
+                            .replacingOccurrences(of: "\n", with: " │ ")
+                        record(.read, .pass("读屏原文（前\(keep)字）：\(head)",
+                                            backend: .runner, detail: [:]), elapsed: 0)
                     }
                     break
                 }
