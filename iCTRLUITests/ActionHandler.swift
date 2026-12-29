@@ -5029,6 +5029,45 @@ class ActionHandler {
             keyboardValue = timedLap("keyboard") { keyboardState(body: rawBoundedBody) }
         }
 
+        // ── AX self-check ───────────────────────────────────────────────
+        // Four nodes at 0ms of render time from two different snapshot paths
+        // is not a slow read, it is a read that did not happen. Measuring the
+        // target separates "wrong process" from "tree trimmed by the system" —
+        // and `icons` is the one that matters: home screen icons are their own
+        // element type (XCUIElementTypeIcon), so if that query answers with
+        // real app names then the whole-tree approach was never required.
+        var probe: [String: JSONValue] = [:]
+        if cmd.probeAX == true {
+            let pt = nowMonotonic
+            probe["exists"] = .bool(target.exists)
+            probe["state"] = .int(Int(target.state.rawValue))
+            let probeWins = target.windows.allElementsBoundByIndex
+            probe["windows"] = .int(probeWins.count)
+            var wFrames: [JSONValue] = []
+            for w in probeWins.prefix(4) {
+                let f = w.frame
+                wFrames.append(.string("\(clampedInt(f.minX)),\(clampedInt(f.minY)) "
+                                       + "\(clampedInt(f.width))x\(clampedInt(f.height))"))
+            }
+            probe["window_frames"] = .array(wFrames)
+            let icons = target.icons.allElementsBoundByIndex
+            probe["icons"] = .int(icons.count)
+            probe["icon_labels"] = .array(icons.prefix(16).map { .string($0.label) })
+            var snapNodes = -1
+            if let snap = appSnap {
+                var stack: [XCUIElementSnapshot] = [snap]
+                var n = 0
+                while let node = stack.popLast(), n < 6000 {
+                    n += 1
+                    stack.append(contentsOf: node.children)
+                }
+                snapNodes = n
+            }
+            probe["snap_nodes"] = .int(snapNodes)
+            probe["tree_chars"] = .int(body.count)
+            probe["probe_ms"] = .int(Int((nowMonotonic - pt) * 1000))
+        }
+
         var result: [String: JSONValue] = [
             "format": .string("text"),
             "source": .string(body),
@@ -5044,6 +5083,7 @@ class ActionHandler {
             // private API shifts again, and the only symptom would be the old
             // multi-second timings — so make it observable.
             "snapshot_path": .string(usedBoundedSnapshot ? "bounded" : "full"),
+            "ax_probe": probe.isEmpty ? .null : .object(probe),
             // Where the time actually went. fetch_ms is the AX round trip into
             // the target app; render_ms is walking that tree and building the
             // text. They have different fixes — a slow fetch means the app's

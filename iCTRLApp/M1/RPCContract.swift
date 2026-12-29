@@ -34,6 +34,7 @@ enum ZD {
         static let skipProbes = "skip_probes"
         static let minNodes = "min_nodes"
         static let bounded = "bounded"
+        static let probeAX = "probe_ax"
     }
 
     /// The home screen's own process: what `home` leaves in front, and the one
@@ -66,6 +67,9 @@ enum ZD {
         var dumpSource = false
         /// false = full snapshot path (the other side of the bounded trade).
         var bounded = true
+        /// Measure the target after reading it (exists / state / windows /
+        /// icon query) and report the numbers. A diagnostic, not a read.
+        var probeAX = false
 
         static func load(_ defaults: UserDefaults = .standard) -> ReadConfig {
             var c = ReadConfig()
@@ -91,6 +95,9 @@ enum ZD {
             }
             if defaults.object(forKey: "read_bounded") != nil {
                 c.bounded = defaults.bool(forKey: "read_bounded")
+            }
+            if defaults.object(forKey: "read_probe_ax") != nil {
+                c.probeAX = defaults.bool(forKey: "read_probe_ax")
             }
             return c
         }

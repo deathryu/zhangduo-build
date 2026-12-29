@@ -40,6 +40,7 @@ struct ActionCommand {
     var skipProbes: Bool?
     var minNodes: Int?
     var bounded: Bool?
+    var probeAX: Bool?
     // screenshot encoding
     var format: String?
     var quality: Double?
@@ -102,6 +103,7 @@ struct ActionCommand {
         self.skipProbes = params?["skip_probes"]?.boolValue
         self.minNodes = params?["min_nodes"]?.intValue
         self.bounded = params?["bounded"]?.boolValue
+        self.probeAX = params?["probe_ax"]?.boolValue
         // filter can be a nested object {type,label,text} or top-level keys.
         let filter = params?["filter"]?.objectValue
         self.filterType = filter?["type"]?.stringValue ?? params?["filter_type"]?.stringValue

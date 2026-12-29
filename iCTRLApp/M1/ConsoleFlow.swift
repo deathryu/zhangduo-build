@@ -131,6 +131,7 @@ final class ConsoleFlow: ObservableObject {
         if cfg.visibleOnly { readParams[ZD.Param.visibleOnly] = true }
         if cfg.skipProbes { readParams[ZD.Param.skipProbes] = true }
         if !cfg.bounded { readParams[ZD.Param.bounded] = false }
+        if cfg.probeAX { readParams[ZD.Param.probeAX] = true }
 
         var snapshot: [String: Any] = [:]
         clock = CFAbsoluteTimeGetCurrent()
@@ -169,8 +170,9 @@ final class ConsoleFlow: ObservableObject {
                     }
                     if cfg.dumpSource, let tree = snapshot["source"] as? String, !tree.isEmpty {
                         // What the tree actually looked like. A four-node reply
-                        // is only diagnosable if you can see the four nodes.
-                        detail["tree_head"] = String(tree.prefix(600))
+                        // is only diagnosable if you can see the four nodes —
+                        // 600 chars cut the interesting half off last time.
+                        detail["tree_head"] = String(tree.prefix(3000))
                             .replacingOccurrences(of: "\n", with: " │ ")
                     }
                     let path = (detail["path"] as? String) ?? "?"
@@ -183,6 +185,28 @@ final class ConsoleFlow: ObservableObject {
                                         backend: .runner,
                                         detail: detail),
                            elapsed: lap())
+                    // The probe is the whole point of a diagnostic run, and
+                    // Step.detail is a String the view actually renders — a
+                    // dictionary in `detail` would have been invisible.
+                    if let probe = snapshot["ax_probe"] as? [String: Any] {
+                        var bits: [String] = []
+                        if let v = probe["exists"] as? NSNumber { bits.append("存在=\(v.boolValue ? 1 : 0)") }
+                        if let v = probe["state"] as? NSNumber { bits.append("state=\(v.intValue)") }
+                        if let v = probe["windows"] as? NSNumber { bits.append("窗口=\(v.intValue)") }
+                        if let v = probe["icons"] as? NSNumber { bits.append("图标=\(v.intValue)") }
+                        if let v = probe["snap_nodes"] as? NSNumber { bits.append("快照节点=\(v.intValue)") }
+                        if let v = probe["probe_ms"] as? NSNumber { bits.append("自检\(v.intValue)ms") }
+                        var text = "读屏自检：" + (bits.isEmpty ? "无数据" : bits.joined(separator: "，"))
+                        if let names = probe["icon_labels"] as? [Any], !names.isEmpty {
+                            let joined = names.compactMap { $0 as? String }.prefix(10).joined(separator: "、")
+                            text += "；图标名：\(joined)"
+                        }
+                        if let frames = probe["window_frames"] as? [Any], !frames.isEmpty {
+                            let joined = frames.compactMap { $0 as? String }.joined(separator: " ｜ ")
+                            text += "；窗口框：\(joined)"
+                        }
+                        record(.read, .pass(text, backend: .runner, detail: ["probe": probe]), elapsed: 0)
+                    }
                     break
                 }
                 // Wait for the page instead of pressing Home again: Home
