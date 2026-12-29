@@ -29,6 +29,7 @@ enum ZD {
         static let maxDepth = "max_depth"
         static let maxElements = "max_elements"
         static let bundleId = "bundle_id"
+        static let maxChildren = "max_children"
     }
 
     /// The home screen's own process: what `home` leaves in front, and the one
@@ -127,6 +128,10 @@ enum ZDTree {
         var x: Double
         var y: Double
         var source: [String: Any]
+        /// What page_source printed as the element type ("Icon", "Button",
+        /// "StaticText"…). Defaulted so every existing Hit(...) stays valid.
+        var type: String = ""
+        var identifier: String = ""
     }
 
     static func firstNode(label wanted: String, in value: Any) -> Hit? {
@@ -169,7 +174,11 @@ enum ZDTree {
                          ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !label.isEmpty, label.count <= 40, let p = point(of: dict),
                seen.insert(label).inserted {
-                out.append(Hit(label: label, x: p.0, y: p.1, source: dict))
+                out.append(Hit(label: label, x: p.0, y: p.1, source: dict,
+                               type: (dict.zdString("type")
+                                      ?? dict.zdString("element_type")
+                                      ?? ""),
+                               identifier: dict.zdString("identifier") ?? ""))
             }
             for key in dict.keys.sorted() {
                 if let child = dict[key] {

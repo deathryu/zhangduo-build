@@ -59,6 +59,24 @@ final class ConsoleFlow: ObservableObject {
     private static let bannedWords = ["删除", "卸载", "抹掉", "重设", "登出",
                                       "退出", "购买", "取消", "关闭", "停用"]
 
+    /// Everything above this y is the status bar (clock, signal, battery). It is
+    /// full of labelled elements that look exactly like tappable ones, and the
+    /// first run auto-picked the clock at (81, 33). Home screen icons start well
+    /// below it.
+    private static let statusBarBottom: Double = 80
+
+    /// Labels the status bar is made of. The clock arrives as "10:004" — the
+    /// time with a badge digit glued on — so this matches a prefix, not an exact
+    /// time.
+    private static func looksLikeChrome(_ label: String) -> Bool {
+        let t = label.trimmingCharacters(in: .whitespaces)
+        if t.range(of: "^[0-9]{1,2}:[0-9]{2}", options: .regularExpression) != nil { return true }
+        if t.range(of: "^[0-9]{1,3}%$", options: .regularExpression) != nil { return true }
+        let chrome = ["电池", "电量", "Wi-Fi", "无线局域网", "蜂窝", "信号",
+                      "运营商", "中国移动", "中国联通", "中国电信"]
+        return chrome.contains { t.contains($0) }
+    }
+
     func reset() {
         steps = []
         lastError = nil
@@ -101,16 +119,27 @@ final class ConsoleFlow: ObservableObject {
         // second read is cheap; asking the user to fix their home screen is not.
         var snapshot: [String: Any] = [:]
         clock = CFAbsoluteTimeGetCurrent()
+        // The home transition is an animation; reading through it returns the
+        // previous page's tree (four nodes, the app we just left). Waiting costs
+        // less than a second, a re-read costs a lot more.
+        try? await Task.sleep(nanoseconds: 500_000_000)
         for attempt in 1...2 {
             do {
                 // Ask for SpringBoard by name. After `home` that IS the front
                 // app; leaving it to the runner's foreground resolution is what
                 // produced a 4-node tree, because on iOS 27 that resolution can
                 // fail and the runner then read its own host app instead.
+                // max_children is PINNED here, which is the whole reason this
+                // read was slow: unbounded, page_source judges coverage, decides a
+                // low-text screen is a truncated list, and climbs 50 -> 200 -> 500
+                // -> 2000, re-rendering the same tree at 4000 elements at every
+                // rung. 31 icons are not a truncated list. A pinned value takes
+                // one fetch, and above 100 it skips the widening step too.
                 snapshot = try await client.call(
                     ZD.Method.pageSource,
                     [ZD.Param.maxDepth: 12,
                      ZD.Param.maxElements: 400,
+                     ZD.Param.maxChildren: 800,
                      ZD.Param.bundleId: ZD.springBoard],
                     timeout: 20
                 )
@@ -129,7 +158,11 @@ final class ConsoleFlow: ObservableObject {
                         if let render = timing["render_ms"] as? NSNumber { detail["render_ms"] = render.intValue }
                     }
                     let path = (detail["path"] as? String) ?? "?"
-                    let fetch = (detail["fetch_ms"] as? Int).map { "，取树 \($0)ms" } ?? ""
+                    var cost = (detail["fetch_ms"] as? Int).map { "取树 \($0)ms" } ?? ""
+                    if let render = detail["render_ms"] as? Int {
+                        cost += cost.isEmpty ? "渲染 \(render)ms" : "，渲染 \(render)ms"
+                    }
+                    let fetch = cost.isEmpty ? "" : "，\(cost)"
                     record(.read, .pass("读到 \(nodes) 个节点\(suffix)（\(path)\(fetch)）。",
                                         backend: .runner,
                                         detail: detail),
@@ -137,7 +170,7 @@ final class ConsoleFlow: ObservableObject {
                     break
                 }
                 _ = try? await client.call(ZD.Method.home, timeout: 10)
-                try? await Task.sleep(nanoseconds: 700_000_000)
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
             } catch {
                 record(.read, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
                 break
@@ -160,12 +193,18 @@ final class ConsoleFlow: ObservableObject {
         } else if wanted.isEmpty {
             // No target given: take a real element off this screen rather than
             // fail over which page the phone was on.
-            let pool = ZDTree.candidateHits(in: snapshot, limit: 40).filter { candidate in
-                !Self.bannedWords.contains { candidate.label.contains($0) }
+            let pool = ZDTree.candidateHits(in: snapshot, limit: 60).filter { candidate in
+                candidate.y > Self.statusBarBottom
+                    && !Self.looksLikeChrome(candidate.label)
+                    && !Self.bannedWords.contains { candidate.label.contains($0) }
             }
+            // An icon is what a home screen is made of; the type is the runner's
+            // own classification, so this is not a guess about labels.
             let picked = pool.first { candidate in
                 Self.preferredLabels.contains { candidate.label.contains($0) }
-            } ?? pool.first
+            } ?? pool.first { $0.type.lowercased().contains("icon") }
+                ?? pool.first { $0.type.lowercased().contains("button") }
+                ?? pool.first
             if let found = picked {
                 hit = found
                 record(.locate,
