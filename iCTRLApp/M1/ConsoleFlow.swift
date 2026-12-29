@@ -126,37 +126,55 @@ final class ConsoleFlow: ObservableObject {
                 // The runner verifies the switch itself and says how it landed.
                 // "verified" means SpringBoard was SEEN in front; without it 回主屏
                 // was a promise, and 1.0.15 kept it by reading the console anyway.
-                let verified = (reply["verified"] as? NSNumber)?.boolValue ?? false
-                let via = (reply["via"] as? String) ?? "?"
-                let sbPid = (reply["springboard_pid"] as? NSNumber)?.intValue ?? 0
-                let frontPid = (reply["frontmost_pid"] as? NSNumber)?.intValue ?? 0
-                let sbState = (reply["springboard_state"] as? NSNumber)?.intValue ?? -1
-                let how = via == "activate" ? "Home 键无效，改用激活 SpringBoard" : "Home 键"
+                var verified = (reply["verified"] as? NSNumber)?.boolValue ?? false
+                var via = (reply["via"] as? String) ?? "?"
+                var sbPid = (reply["springboard_pid"] as? NSNumber)?.intValue ?? 0
+                var frontPid = (reply["frontmost_pid"] as? NSNumber)?.intValue ?? 0
+                var sbState = (reply["springboard_state"] as? NSNumber)?.intValue ?? -1
+                var how = via == "activate" ? "Home 键无效，改用激活 SpringBoard" : "Home 键"
                 var detail: [String: Any] = ["via": via, "verified": verified,
                                              "springboard_pid": sbPid, "frontmost_pid": frontPid,
                                              "springboard_state": sbState]
                 if let prev = reply["previous_app"] as? String { detail["previous_app"] = prev }
                 if ZDParamStore.bool("flow_home_verify"), !verified {
-                    // One more try from here: the runner's own activate runs inside
-                    // the same call that just pressed Home, and the press can land
-                    // late. The read step re-checks the front app, so this step
-                    // reports what it saw instead of stopping the run — a red line
-                    // with pids in it is worth more than a stopped flow.
+                    // Ask for the switch explicitly, then ask the runner again.
+                    // The runner's own fallback only fires when IT can tell the
+                    // press did not land — and a stale app state is exactly what
+                    // hides that, so from here the decision rides on pids.
                     var retried = false
                     if (try? await client.call(ZD.Method.activateApp,
                                                [ZD.Param.bundleId: ZD.springBoard],
                                                timeout: 10)) != nil {
                         retried = true
-                        try? await Task.sleep(nanoseconds: 600 * 1_000_000)
+                        try? await Task.sleep(nanoseconds: 800 * 1_000_000)
+                        if let again = try? await client.call(ZD.Method.home, timeout: 10) {
+                            verified = (again["verified"] as? NSNumber)?.boolValue ?? false
+                            via = (again["via"] as? String) ?? via
+                            sbPid = (again["springboard_pid"] as? NSNumber)?.intValue ?? sbPid
+                            frontPid = (again["frontmost_pid"] as? NSNumber)?.intValue ?? frontPid
+                            sbState = (again["springboard_state"] as? NSNumber)?.intValue ?? sbState
+                            how = "先激活 SpringBoard 再校验"
+                            detail["retried"] = true
+                            detail["springboard_pid"] = sbPid
+                            detail["frontmost_pid"] = frontPid
+                            detail["verified"] = verified
+                        }
                     }
-                    record(.home,
-                           .fail("按了（\(how)\(retried ? "，并再激活了一次 SpringBoard" : "")），"
-                                 + "但没能确认前台回到 SpringBoard：SpringBoard pid=\(sbPid)，前台 pid=\(frontPid)，state=\(sbState)。"
-                                 + "继续读屏，用读屏那一刻的前台来核对。",
-                                 backend: .runner, detail: detail),
-                           elapsed: lap())
+                    let stateText = sbState >= 0 ? "state \(sbState)" : "state 未测"
+                    if verified {
+                        record(.home, .pass("已回到主屏（\(how)；前台 pid \(frontPid)，SpringBoard pid \(sbPid)，\(stateText)）。",
+                                            backend: .runner, detail: detail), elapsed: lap())
+                    } else {
+                        record(.home,
+                               .fail("按了（\(how)\(retried ? "，并再激活了一次 SpringBoard" : "")），"
+                                     + "但没能确认前台是 SpringBoard：SpringBoard pid=\(sbPid)，前台 pid=\(frontPid)，\(stateText)。"
+                                     + "继续读屏，用读屏那一刻的前台来核对。",
+                                     backend: .runner, detail: detail),
+                               elapsed: lap())
+                    }
                 } else {
-                    record(.home, .pass("已回到主屏（\(how)；前台 pid \(frontPid)，SpringBoard pid \(sbPid)，state \(sbState)）。",
+                    let stateText = sbState >= 0 ? "state \(sbState)" : "state 未测"
+                    record(.home, .pass("已回到主屏（\(how)；前台 pid \(frontPid)，SpringBoard pid \(sbPid)，\(stateText)）。",
                                         backend: .runner, detail: detail), elapsed: lap())
                 }
                 let settleMs = ZDParamStore.int("flow_home_settle_ms")

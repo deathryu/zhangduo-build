@@ -3278,6 +3278,24 @@ class ActionHandler {
         return (out, nil)
     }
 
+    /// SpringBoard's app state, behind the same 60-second breaker the foreground
+    /// resolver keeps. This one question has been measured at 78 seconds on this
+    /// device, so it is worth asking only when the pid comparison could not
+    /// answer — and never twice inside a minute. -1 means "not asked".
+    private func springBoardStateIfCheap() -> Int {
+        if nowMonotonic < Self.springBoardProbeOffUntil { return -1 }
+        let t = nowMonotonic
+        let st = ForegroundApp.appState(forBundleID: "com.apple.springboard")
+        let cost = nowMonotonic - t
+        if cost > 1.0 {
+            Self.springBoardProbeOffUntil = nowMonotonic + 60
+            iCTRLUITests.logBuffer.append(
+                String(format: "⏱ springboard appState probe took %.0fms — off for 60s", cost * 1000))
+            return -1
+        }
+        return Int(st)
+    }
+
     private func pressHome() -> ([String: JSONValue]?, JSONRPCError?) {
         // Which app we are leaving.
         let before = resolveForegroundBundleId()
@@ -3310,13 +3328,16 @@ class ActionHandler {
         func springboardIsFront() -> Bool {
             let front = ForegroundApp.frontmostPID()
             if front > 0 {
-                if springboardPID > 0, front == springboardPID { return true }
-                let sb = ForegroundApp.processID(forBundleID: springboard)
-                if sb > 0, front == sb { return true }
+                let sb = springboardPID > 0
+                    ? springboardPID
+                    : ForegroundApp.processID(forBundleID: springboard)
+                // The pid is the answer. Falling through to the app state here is
+                // what made 1.0.16 report pass with front pid 16405 against a
+                // SpringBoard pid of 4035: that state still said 4 (foreground)
+                // for a screen SpringBoard had already left.
+                return sb > 0 && front == sb
             }
-            // state 4 is runningForeground, and it is the one value this build
-            // has actually measured for SpringBoard (读屏自检 state=4).
-            return AppState(rawValue: ForegroundApp.appState(forBundleID: springboard)) == .foreground
+            return AppState(rawValue: springBoardStateIfCheap()) == .foreground
         }
 
         func leftForeground() -> Bool {
@@ -3385,7 +3406,7 @@ class ActionHandler {
             "via": .string(viaActivate ? "activate" : "press"),
             "springboard_pid": .int(Int(springboardPID)),
             "frontmost_pid": .int(Int(ForegroundApp.frontmostPID())),
-            "springboard_state": .int(Int(ForegroundApp.appState(forBundleID: springboard))),
+            "springboard_state": .int(springBoardStateIfCheap()),
         ], nil)
     }
 
@@ -4638,13 +4659,21 @@ class ActionHandler {
         // to whatever this names. Measured: 回主屏 reported pass, SpringBoard
         // answered with 86 nodes, and the OCR text was this console's own title
         // sitting at y=85, which the locate step then picked as the tap target.
-        let frontAtRead = resolveForegroundBundleId()
+        // Pid comparisons only, and no resolver call. `appState` for SpringBoard
+        // has been measured at 78 seconds on this device; asking it here is what
+        // turned a 35ms read into a 27-second timeout on 1.0.16. That question
+        // belongs behind the resolver's 60-second breaker, never in front of every
+        // fetch.
         let frontmostPidAtRead = ForegroundApp.frontmostPID()
-        let springboardPidAtRead = ForegroundApp.processID(forBundleID: "com.apple.springboard")
-        let springboardStateAtRead = ForegroundApp.appState(forBundleID: "com.apple.springboard")
-        let springboardFrontAtRead = (frontmostPidAtRead > 0
-            && frontmostPidAtRead == springboardPidAtRead)
-            || AppState(rawValue: springboardStateAtRead) == .foreground
+        let springboardPidAtRead = springboardPID > 0
+            ? springboardPID
+            : ForegroundApp.processID(forBundleID: "com.apple.springboard")
+        let springboardFrontAtRead = frontmostPidAtRead > 0 && springboardPidAtRead > 0
+            && frontmostPidAtRead == springboardPidAtRead
+        // Name the front app from cache only — a cache cannot probe.
+        let frontAtRead: String? = frontByPID[frontmostPidAtRead]
+            ?? Self.lastFront?.bid
+            ?? (frontmostPidAtRead > 0 ? "pid \(frontmostPidAtRead)" : nil)
         let fetchStart = nowMonotonic
 
         // maxChildren is one of only TWO knobs the AX server honours at fetch
@@ -5196,7 +5225,6 @@ class ActionHandler {
             "springboard_front": .bool(springboardFrontAtRead),
             "frontmost_pid": .int(Int(frontmostPidAtRead)),
             "springboard_pid": .int(Int(springboardPidAtRead)),
-            "springboard_state": .int(Int(springboardStateAtRead)),
             "total_returned": .int(count),
             "coordinate_space": .string("points"),
             "hint": .string(hint),
