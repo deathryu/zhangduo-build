@@ -63,6 +63,15 @@ final class DeviceCapabilities: ObservableObject {
         }
         let after = Double(UIScreen.main.brightness)
         brightness = after
+        // Auto-brightness and the panel itself can move the level a beat after
+        // the write, which made the read-back look arbitrary (0.05 asked, 0.50
+        // shown). Sample again once things settle so the panel reports the value
+        // the device actually kept, not the one we requested.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self else { return }
+            self.brightness = Double(UIScreen.main.brightness)
+        }
 
         let detail: [String: Any] = [
             "previous": before,

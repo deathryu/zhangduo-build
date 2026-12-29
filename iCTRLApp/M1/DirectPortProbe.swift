@@ -58,10 +58,17 @@ final class DirectPortProbe: ObservableObject {
         let tunnel = await probe(host: Self.tunnelHost)
         lines.append("\(Self.tunnelHost):\(Self.port) → \(tunnel.text)（对照，隧道路径）")
 
-        if case .refused = direct.verdict, case .listening = tunnel.verdict {
+        switch (direct.verdict, tunnel.verdict) {
+        case (.refused, .listening):
             lines.append("结论：隧道能到、回环不能到，说明限制在 iOS 的 loopback 权限，不是服务没起。")
-        } else if case .listening = direct.verdict {
+        case (.listening, _):
             lines.append("结论：回环直接可达，握手协议留 M2 按 RSD 实现，不再需要隧道做前置。")
+        case (.silent, .silent):
+            lines.append("结论：两条路都连得上、都不主动开口 —— 端口在听，等客户端先握手。通道 A 待定，M2 按 RSD 做 TLS 握手定性。")
+        case (.silent, _):
+            lines.append("结论：回环连得上、对方要握手才开口。通道 A 待定，M2 按 RSD 做 TLS 握手定性。")
+        default:
+            break
         }
     }
 
@@ -103,8 +110,14 @@ final class DirectPortProbe: ObservableObject {
                             finish(Probe(verdict: .refused("recv: \(error.localizedDescription)"),
                                          text: "连上但接收失败：\(error.localizedDescription)"))
                         } else if isDone {
-                            finish(Probe(verdict: .refused("closed by peer"),
-                                         text: "连上后对方立即关闭（\(host)）"))
+                            // Connect succeeded, then the peer sent FIN without
+                            // asking us anything. That is a listener waiting for
+                            // the client to speak first (RSD waits for the TLS
+                            // hello), not a closed port: judged as "silent", to be
+                            // settled by a real handshake in M2. Calling this
+                            // "refused" read a listening service as a dead end.
+                            finish(Probe(verdict: .silent,
+                                         text: "连上后对方立即关闭（未握手就 FIN，\(host)）"))
                         } else {
                             finish(Probe(verdict: .silent, text: "连上，1.5s 内没有主动数据"))
                         }

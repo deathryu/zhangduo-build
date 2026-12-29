@@ -15,6 +15,7 @@ import Foundation
 final class ConsoleFlow: ObservableObject {
 
     enum Phase: String, CaseIterable {
+        case home = "回主屏"
         case dim = "压暗"
         case read = "读屏"
         case locate = "定位"
@@ -40,8 +41,9 @@ final class ConsoleFlow: ObservableObject {
     /// read-back saturates to 0 — the intended "as dark as it goes", and the
     /// reason A1's verdict is judged against the previous value, not this one.
     @Published var dimLevel: Double = 0.05
-    /// Element to look for in the dumped tree. Defaults to the Settings icon,
-    /// present on the home screen this flow starts from.
+    /// Element to look for in the dumped tree — a home screen icon name ("设置"
+    /// is what iOS labels the Settings icon, not the app's own title). The run
+    /// presses home first, so the tree it searches is the home screen.
     @Published var targetLabel: String = "设置"
 
     func reset() {
@@ -55,7 +57,6 @@ final class ConsoleFlow: ObservableObject {
         reset()
         defer { running = false }
 
-        // 1 — dim (host)
         var clock = CFAbsoluteTimeGetCurrent()
         func lap() -> Int {
             let now = CFAbsoluteTimeGetCurrent()
@@ -63,9 +64,25 @@ final class ConsoleFlow: ObservableObject {
             clock = now
             return ms
         }
+
+        // 1 — home first (runner). page_source reads whatever app is in front,
+        // and when this button is pressed that is this console: the tree came
+        // back as this very list, four nodes, no 设置 anywhere in it. Going home
+        // is also what makes the target label mean anything -- it is a home
+        // screen icon name, not the Settings app's own title.
+        clock = CFAbsoluteTimeGetCurrent()
+        do {
+            _ = try await client.call(ZD.Method.home, timeout: 10)
+            record(.home, .pass("已回到主屏（读屏看的是前台 App）。", backend: .runner), elapsed: lap())
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        } catch {
+            record(.home, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
+        }
+
+        // 2 — dim (host)
         record(.dim, caps.setBrightness(dimLevel), elapsed: lap())
 
-        // 2 — read the screen (runner)
+        // 3 — read the screen (runner)
         var snapshot: [String: Any] = [:]
         clock = CFAbsoluteTimeGetCurrent()
         do {
@@ -80,7 +97,7 @@ final class ConsoleFlow: ObservableObject {
             record(.read, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
         }
 
-        // 3 — locate (pure local work on the reply)
+        // 4 — locate (pure local work on the reply)
         clock = CFAbsoluteTimeGetCurrent()
         var hit: ZDTree.Hit?
         if snapshot.isEmpty {
@@ -93,10 +110,17 @@ final class ConsoleFlow: ObservableObject {
                        detail: ["x": found.x, "y": found.y, "label": found.label]),
                    elapsed: lap())
         } else {
-            record(.locate, .fail("读屏结果里没有标签含「\(targetLabel)」的可点击元素。", backend: .runner), elapsed: lap())
+            var why = "读屏结果里没有标签含「\(targetLabel)」的可点击元素。"
+            let names = ZDTree.candidateLabels(in: snapshot, limit: 10)
+            if names.isEmpty {
+                why += " 这次一个带坐标的元素都没读到，前台可能不是主屏或读屏被拒。"
+            } else {
+                why += " 当时读到的元素：" + names.joined(separator: "／")
+            }
+            record(.locate, .fail(why, backend: .runner), elapsed: lap())
         }
 
-        // 4 — tap (runner)
+        // 5 — tap (runner)
         clock = CFAbsoluteTimeGetCurrent()
         if let target = hit {
             do {
@@ -119,11 +143,11 @@ final class ConsoleFlow: ObservableObject {
             record(.tap, .fail("跳过：第 3 步没有可点击目标。", backend: .runner), elapsed: lap())
         }
 
-        // 5 — keep awake (host; the runner cannot, see A3)
+        // 6 — keep awake (host; the runner cannot, see A3)
         clock = CFAbsoluteTimeGetCurrent()
         record(.keepAwake, caps.setKeepAwake(true), elapsed: lap())
 
-        // 6 — restore, unconditionally
+        // 7 — restore, unconditionally
         clock = CFAbsoluteTimeGetCurrent()
         let brightnessBack = caps.restoreBrightness()
         let awakeBack = caps.setKeepAwake(false)

@@ -42,6 +42,12 @@ struct ConsoleView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear(perform: activate)
         .onDisappear(perform: deactivate)
+        // Brightness is written by the system too (auto-brightness, app
+        // switches), so poll it while the console is up instead of trusting one
+        // read at appear time.
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+            caps.refresh()
+        }
     }
 
     // MARK: - Runner
@@ -292,7 +298,7 @@ struct ConsoleView: View {
         } header: {
             Text("端到端 · \(flow.summary)")
         } footer: {
-            Text("压暗 → 读屏 → 定位 → 点击 → 常亮 → 恢复。恢复步无条件执行，中途失败也会把亮度与常亮还原。")
+            Text("回主屏 → 压暗 → 读屏 → 定位 → 点击 → 常亮 → 恢复。第一步由 Runner 按 Home 回主屏：读屏读的是前台 App，人在本页面点按钮时前台就是它自己，树里只有这一屏的控件，永远找不到「设置」。目标标签填主屏图标名（「设置」「相机」这类），不是 App 内的标题。恢复步无条件执行，中途失败也会把亮度与常亮还原。")
         }
     }
 

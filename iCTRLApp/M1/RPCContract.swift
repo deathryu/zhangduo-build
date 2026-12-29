@@ -132,6 +132,42 @@ enum ZDTree {
         count(value, depth: 0)
     }
 
+    /// Every labelled node that has a point, in tree order. A failed locate used
+    /// to say only "no such label", which reads the same whether the tree was
+    /// the wrong screen or the label was merely spelled differently. Printing
+    /// what was on screen answers that in one line.
+    static func candidateLabels(in value: Any, limit: Int = 10) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        collect(value, depth: 0, limit: limit, seen: &seen, into: &out)
+        return out
+    }
+
+    private static func collect(_ value: Any, depth: Int, limit: Int,
+                                seen: inout Set<String>, into out: inout [String]) {
+        guard depth < 64, out.count < limit else { return }
+        if let dict = value as? [String: Any] {
+            let label = (dict.zdString("label")
+                         ?? dict.zdString("name")
+                         ?? dict.zdString("text")
+                         ?? dict.zdString("value")
+                         ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty, label.count <= 24, point(of: dict) != nil,
+               seen.insert(label).inserted {
+                out.append(label)
+            }
+            for key in dict.keys.sorted() {
+                if let child = dict[key] {
+                    collect(child, depth: depth + 1, limit: limit, seen: &seen, into: &out)
+                }
+            }
+        } else if let array = value as? [Any] {
+            for item in array {
+                collect(item, depth: depth + 1, limit: limit, seen: &seen, into: &out)
+            }
+        }
+    }
+
     private static func walk(_ value: Any, needle: String, depth: Int) -> Hit? {
         guard depth < 64 else { return nil }
 
