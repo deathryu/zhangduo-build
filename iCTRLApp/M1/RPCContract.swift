@@ -70,6 +70,9 @@ enum ZD {
         /// Measure the target after reading it (exists / state / windows /
         /// icon query) and report the numbers. A diagnostic, not a read.
         var probeAX = false
+        /// How far above an OCR label the icon sits, in points. The home
+        /// screen's label is under its icon; tapping the text does nothing.
+        var iconTapOffset = 45.0
 
         static func load(_ defaults: UserDefaults = .standard) -> ReadConfig {
             var c = ReadConfig()
@@ -98,6 +101,9 @@ enum ZD {
             }
             if defaults.object(forKey: "read_probe_ax") != nil {
                 c.probeAX = defaults.bool(forKey: "read_probe_ax")
+            }
+            if defaults.object(forKey: "read_icon_offset") != nil {
+                c.iconTapOffset = defaults.double(forKey: "read_icon_offset")
             }
             return c
         }

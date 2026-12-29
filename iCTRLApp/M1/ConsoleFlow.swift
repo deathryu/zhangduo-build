@@ -154,13 +154,20 @@ final class ConsoleFlow: ObservableObject {
                     readParams,
                     timeout: 20
                 )
-                let nodes = ZDTree.countNodes(in: snapshot)
+                // Not ZDTree.countNodes: that counts dictionaries in the reply,
+                // so adding a diagnostic object bumped it from 4 to 5 and looked
+                // like the tree had grown. These are the numbers that mean
+                // something.
+                let axCount = (snapshot["total_returned"] as? NSNumber)?.intValue ?? 0
+                let ocrCount = (snapshot["ocr_count"] as? NSNumber)?.intValue ?? 0
+                let nodes = axCount + ocrCount
                 if nodes >= 8 || attempt == max(1, cfg.attempts) {
                     let suffix = attempt > 1 ? "（第二次回主屏后又读了一次）" : ""
                     // What was actually read, and where the time went: a sparse
                     // tree means two very different things depending on whether
                     // the fetch was bounded or fell back to a full snapshot.
-                    var detail: [String: Any] = ["nodes": nodes, "attempt": attempt]
+                    var detail: [String: Any] = ["nodes": nodes, "attempt": attempt,
+                                                 "ax_nodes": axCount, "ocr_nodes": ocrCount]
                     if let from = snapshot["bundle_id_resolved"] as? String { detail["read"] = from }
                     if let path = snapshot["snapshot_path"] as? String { detail["path"] = path }
                     if let timing = snapshot["timing"] as? [String: Any] {
@@ -181,7 +188,8 @@ final class ConsoleFlow: ObservableObject {
                         cost += cost.isEmpty ? "渲染 \(render)ms" : "，渲染 \(render)ms"
                     }
                     let fetch = cost.isEmpty ? "" : "，\(cost)"
-                    record(.read, .pass("读到 \(nodes) 个节点\(suffix)（\(path)\(fetch)）。",
+                    let split = ocrCount > 0 ? "无障碍 \(axCount) + OCR \(ocrCount)" : "\(axCount)"
+                    record(.read, .pass("读到 \(split) 个节点\(suffix)（\(path)\(fetch)）。",
                                         backend: .runner,
                                         detail: detail),
                            elapsed: lap())
@@ -288,12 +296,23 @@ final class ConsoleFlow: ObservableObject {
         clock = CFAbsoluteTimeGetCurrent()
         if let target = hit {
             do {
+                // An OCR hit is text, and on the home screen that text is the
+                // app's name under its icon: tapping the text taps nothing. The
+                // icon sits above it, so the tap moves up before it lands.
+                var tapX = target.x
+                var tapY = target.y
+                var shifted = false
+                if target.type.lowercased().contains("ocr"), cfg.iconTapOffset > 0 {
+                    let raised = target.y - cfg.iconTapOffset
+                    if raised > Self.statusBarBottom + 4 { tapY = raised; shifted = true }
+                }
                 let reply = try await client.call(
                     ZD.Method.tap,
-                    [ZD.Param.x: target.x, ZD.Param.y: target.y],
+                    [ZD.Param.x: tapX, ZD.Param.y: tapY],
                     timeout: 20
                 )
-                var text = "已点击 (\(Int(target.x)), \(Int(target.y)))"
+                var text = "已点击 (\(Int(tapX)), \(Int(tapY)))"
+                if shifted { text += "（按「图标在文字上方」上移了 \(Int(cfg.iconTapOffset))pt）" }
                 if let settle = reply["settle"] as? [String: Any], let stable = settle["stable"] as? Bool {
                     text += stable ? "，页面已稳定。" : "，页面仍在变化。"
                 } else {

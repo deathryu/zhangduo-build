@@ -36,6 +36,7 @@ struct ConsoleView: View {
     @AppStorage("read_dump_source") private var readDumpSource = false
     @AppStorage("read_bounded") private var readBounded = true
     @AppStorage("read_probe_ax") private var readProbeAX = false
+    @AppStorage("read_icon_offset") private var readIconOffset = 45.0
 
     var body: some View {
         Form {
@@ -293,12 +294,19 @@ struct ConsoleView: View {
                 Stepper("重试等待：\(readRetryMs) ms", value: $readRetryMs, in: 0...5000, step: 100)
                 Toggle("bounded 取树", isOn: $readBounded)
                 Toggle("读屏自检（探目标与图标查询）", isOn: $readProbeAX)
+                HStack {
+                    Text("图标在文字上方")
+                    Spacer()
+                    TextField("pt", value: $readIconOffset, format: .number)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 70)
+                }
                 Toggle("只读屏幕内（visible_only）", isOn: $readVisibleOnly)
                 Toggle("跳过 scroll_position / keyboard 探测", isOn: $readSkipProbes)
                 Toggle("结果里附读屏原文（前 600 字）", isOn: $readDumpSource)
             }
         } footer: {
-            Text("直接进 page_source 请求，改完点「跑一遍端到端」就生效，不用重装。max_children 填 0 表示交给 Runner 自己定（SpringBoard 用 50；1.0.6 试过 800，私有接口返回的是一棵只剩 4 个节点的树）。关掉 bounded 就走全量快照那条路：慢，但和 bounded 是两条独立通道，主屏读不全时可以拿它做对照。打开「读屏自检」会在读完之后再探一次目标本身：是否存在、状态、窗口数、图标查询能拿到几个、各自叫什么。")
+            Text("直接进 page_source 请求，改完点「跑一遍端到端」就生效，不用重装。max_children 填 0 表示交给 Runner 自己定（SpringBoard 用 50；1.0.6 试过 800，私有接口返回的是一棵只剩 4 个节点的树）。关掉 bounded 就走全量快照那条路：慢，但和 bounded 是两条独立通道，主屏读不全时可以拿它做对照。打开「读屏自检」会在读完之后再探一次目标本身：是否存在、状态、窗口数、图标查询能拿到几个、各自叫什么。主屏的无障碍树是空壳（只有 Application/Window/Other，没有名字），所以主屏一律改用 OCR 读屏；点 OCR 到的文字时自动上移「图标在文字上方」这个距离，落到图标本体上。")
         }
     }
 

@@ -5029,6 +5029,19 @@ class ActionHandler {
             keyboardValue = timedLap("keyboard") { keyboardState(body: rawBoundedBody) }
         }
 
+        // ── The home screen has no accessibility content ────────────────
+        // Its tree is Application / Window / Other with every label empty, on
+        // every path: on iOS 26/27 XCUITest gets SpringBoard's structure and
+        // nothing inside it. Fifteen windows, zero names — measured, not
+        // inferred. The screen is full of text all the same, and that is what
+        // OCR reads. Its items are {label, x, y, width, height, element_type},
+        // the flat shape ZDTree already resolves, so the console's locator can
+        // use them with no change at all.
+        // Same rule for any page whose tree exposes nothing on screen.
+        if ocrFallback == nil, isHomeScreen || visibleLabelledCoverage(body) < 0.05 {
+            ocrFallback = runOCR(query: nil, fast: false, minConfidence: 0.3)
+        }
+
         // ── AX self-check ───────────────────────────────────────────────
         // Four nodes at 0ms of render time from two different snapshot paths
         // is not a slow read, it is a read that did not happen. Measuring the
@@ -5103,6 +5116,7 @@ class ActionHandler {
             }
             probe["labels"] = .array(labels)
             probe["tree_chars"] = .int(body.count)
+            probe["ocr_items"] = .int(ocrFallback?.items.count ?? 0)
             probe["probe_ms"] = .int(Int((nowMonotonic - pt) * 1000))
         }
 
