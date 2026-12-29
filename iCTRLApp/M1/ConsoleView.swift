@@ -34,6 +34,7 @@ struct ConsoleView: View {
     @AppStorage("read_visible_only") private var readVisibleOnly = false
     @AppStorage("read_skip_probes") private var readSkipProbes = true
     @AppStorage("read_dump_source") private var readDumpSource = false
+    @AppStorage("read_bounded") private var readBounded = true
 
     var body: some View {
         Form {
@@ -289,12 +290,13 @@ struct ConsoleView: View {
                 Stepper("最多读几次：\(readAttempts)", value: $readAttempts, in: 1...4)
                 Stepper("读前等待：\(readSettleMs) ms", value: $readSettleMs, in: 0...3000, step: 100)
                 Stepper("重试等待：\(readRetryMs) ms", value: $readRetryMs, in: 0...5000, step: 100)
+                Toggle("bounded 取树", isOn: $readBounded)
                 Toggle("只读屏幕内（visible_only）", isOn: $readVisibleOnly)
                 Toggle("跳过 scroll_position / keyboard 探测", isOn: $readSkipProbes)
                 Toggle("结果里附读屏原文（前 600 字）", isOn: $readDumpSource)
             }
         } footer: {
-            Text("直接进 page_source 请求，改完点「跑一遍端到端」就生效，不用重装。max_children 填 0 表示交给 Runner 自己定（SpringBoard 用 50；1.0.6 试过 800，私有接口返回的是一棵只剩 4 个节点的树）。")
+            Text("直接进 page_source 请求，改完点「跑一遍端到端」就生效，不用重装。max_children 填 0 表示交给 Runner 自己定（SpringBoard 用 50；1.0.6 试过 800，私有接口返回的是一棵只剩 4 个节点的树）。关掉 bounded 就走全量快照那条路：慢，但和 bounded 是两条独立通道，主屏读不全时可以拿它做对照。")
         }
     }
 

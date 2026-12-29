@@ -4594,7 +4594,11 @@ class ActionHandler {
         var ladderSteps: [String] = []
         var capRaisedForGrowth = false
         var ocrFallback: (items: [JSONValue], shotMs: Double, ocrMs: Double)?
-        let boundedEnabled = true
+        // Was compile-time. This is the flag that picks the snapshot path, and
+        // the home screen is exactly where the two paths disagree (bounded: four
+        // nodes in 56ms; the full snapshot is the untested side of that trade).
+        // Making it a parameter means testing the other side costs one tap.
+        let boundedEnabled = cmd.bounded ?? true
         let fetchStart = nowMonotonic
 
         // maxChildren is one of only TWO knobs the AX server honours at fetch

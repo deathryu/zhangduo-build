@@ -130,6 +130,7 @@ final class ConsoleFlow: ObservableObject {
         if cfg.maxChildren > 0 { readParams[ZD.Param.maxChildren] = cfg.maxChildren }
         if cfg.visibleOnly { readParams[ZD.Param.visibleOnly] = true }
         if cfg.skipProbes { readParams[ZD.Param.skipProbes] = true }
+        if !cfg.bounded { readParams[ZD.Param.bounded] = false }
 
         var snapshot: [String: Any] = [:]
         clock = CFAbsoluteTimeGetCurrent()

@@ -46,8 +46,8 @@ PROBE_IPA     = BrightnessProbe.ipa
 # (see the PlistBuddy block below). Keep the three in step -- project.yml x2 and
 # here -- every time something ships. The Runner matters most: it is the process
 # that answers /whoami, so its CFBundleVersion is the one you read on the phone.
-SHIP_VERSION  ?= 1.0.9
-SHIP_BUILD    ?= 10
+SHIP_VERSION  ?= 1.0.10
+SHIP_BUILD    ?= 11
 
 # Signing identity is read from the freshly-built app (below, in `ipa`) so the
 # re-sign uses EXACTLY what xcodebuild chose from the Xcode project's automatic

@@ -33,6 +33,7 @@ enum ZD {
         static let visibleOnly = "visible_only"
         static let skipProbes = "skip_probes"
         static let minNodes = "min_nodes"
+        static let bounded = "bounded"
     }
 
     /// The home screen's own process: what `home` leaves in front, and the one
@@ -63,6 +64,8 @@ enum ZD {
         var visibleOnly = false
         var skipProbes = true
         var dumpSource = false
+        /// false = full snapshot path (the other side of the bounded trade).
+        var bounded = true
 
         static func load(_ defaults: UserDefaults = .standard) -> ReadConfig {
             var c = ReadConfig()
@@ -85,6 +88,9 @@ enum ZD {
             }
             if defaults.object(forKey: "read_dump_source") != nil {
                 c.dumpSource = defaults.bool(forKey: "read_dump_source")
+            }
+            if defaults.object(forKey: "read_bounded") != nil {
+                c.bounded = defaults.bool(forKey: "read_bounded")
             }
             return c
         }
