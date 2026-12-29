@@ -129,17 +129,15 @@ final class ConsoleFlow: ObservableObject {
                 // app; leaving it to the runner's foreground resolution is what
                 // produced a 4-node tree, because on iOS 27 that resolution can
                 // fail and the runner then read its own host app instead.
-                // max_children is PINNED here, which is the whole reason this
-                // read was slow: unbounded, page_source judges coverage, decides a
-                // low-text screen is a truncated list, and climbs 50 -> 200 -> 500
-                // -> 2000, re-rendering the same tree at 4000 elements at every
-                // rung. 31 icons are not a truncated list. A pinned value takes
-                // one fetch, and above 100 it skips the widening step too.
+                // No max_children from here. 1.0.6 pinned 800 to skip the
+                // runner's coverage ladder and the private AX request answered
+                // with a root of four children — the icons were gone. The runner
+                // now pins 50 for SpringBoard itself, and skips the widening
+                // steps there.
                 snapshot = try await client.call(
                     ZD.Method.pageSource,
                     [ZD.Param.maxDepth: 12,
                      ZD.Param.maxElements: 400,
-                     ZD.Param.maxChildren: 800,
                      ZD.Param.bundleId: ZD.springBoard],
                     timeout: 20
                 )
@@ -169,7 +167,9 @@ final class ConsoleFlow: ObservableObject {
                            elapsed: lap())
                     break
                 }
-                _ = try? await client.call(ZD.Method.home, timeout: 10)
+                // Wait for the page instead of pressing Home again: Home
+                // restarts the very animation we just waited out, and a read
+                // through it returns the previous page's four nodes.
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
             } catch {
                 record(.read, .fail(ZD.describe(error), backend: .runner), elapsed: lap())

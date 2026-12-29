@@ -183,6 +183,8 @@ class ActionHandler {
     /// is in front (testmanagerd answers in milliseconds), and cached by pid.
     /// The last front app named, and when — for the static precheck.
     private static var lastFront: (bid: String, at: TimeInterval)?
+    /// After one slow SpringBoard appState probe, stop probing for a minute.
+    private static var springBoardProbeOffUntil: TimeInterval = 0
 
     private func resolveForegroundBundleId() -> String? {
         let bid = resolveForegroundBundleIdUncached()
@@ -205,8 +207,21 @@ class ActionHandler {
         // you in front?" — ~11s per read on the home screen, all answering no.
         // SpringBoard is what is in front there and XCTest always tracks it,
         // so its state answers the same question in milliseconds.
-        if ForegroundApp.appState(forBundleID: "com.apple.springboard") == AppState.foreground.rawValue {
-            return "com.apple.springboard"
+        // ...but this probe has to be self-limiting too. It was the only
+        // change in the path when a read took 78s, so its cost is measured:
+        // one slow probe switches it off for a minute rather than paying it on
+        // every call. Falls back to the sweep below, which pageSource in turn
+        // survives by asking SpringBoard explicitly.
+        if nowMonotonic >= Self.springBoardProbeOffUntil {
+            let probeStart = nowMonotonic
+            let sbFront = ForegroundApp.appState(forBundleID: "com.apple.springboard") == AppState.foreground.rawValue
+            let probeCost = nowMonotonic - probeStart
+            if probeCost > 1.0 {
+                Self.springBoardProbeOffUntil = nowMonotonic + 60
+                iCTRLUITests.logBuffer.append(
+                    String(format: "🐌 springboard appState probe took %.0fms — off for 60s", probeCost * 1000))
+            }
+            if sbFront { return "com.apple.springboard" }
         }
         let pid = ForegroundApp.frontmostPID()
         guard pid > 0 else { return nil }
@@ -4590,7 +4605,18 @@ class ActionHandler {
         //
         // An explicit max_children pins the value (one fetch, no ladder) so the
         // parameter stays predictable for callers doing their own tuning.
-        let pinnedChildren = cmd.maxChildren.map { max(1, min($0, 5000)) }
+        // The home screen is the one page where the coverage ladder is pure
+        // cost: it holds almost no text, so every rung re-renders the same tree
+        // to test a child cap that was never hit (measured: 24s for 31 icons).
+        // Pinned to the ladder's own starting value, and the widening steps are
+        // skipped for it.
+        //
+        // NOT pinned higher: 1.0.6 sent 800 and the private AX request answered
+        // with a root of four children — the page's icons were gone. The value
+        // goes straight into maxChildren AND maxArrayCount, and this API does
+        // not tolerate an arbitrary large one.
+        let isHomeScreen = inspectedBundleId == "com.apple.springboard"
+        let pinnedChildren = isHomeScreen ? 50 : cmd.maxChildren.map { max(1, min($0, 5000)) }
 
         /// One bounded fetch + render at a given child cap.
         func attempt(_ children: Int) -> (body: String, nodes: Int, truncated: Bool, capHit: () -> Bool)? {
@@ -4657,7 +4683,7 @@ class ActionHandler {
                 // A caller pinning max_children:50 (as documented usage does) skips
                 // the climb below, and on a grown list got a few percent coverage
                 // and "ocr". Widen once there too.
-                if pinned <= 100, let c = chosen, cmd.visibleOnly == true,
+                if pinned <= 100, !isHomeScreen, let c = chosen, cmd.visibleOnly == true,
                    visibleLabelledCoverage(c.body) < Self.treeCoverageThreshold,
                    Self.contentTextCount(c.body, height: pointSize.height) < Self.minTreeTextItems, c.capHit(),
                    let bid = inspectedBundleId, let fast = visibleListBody(bid) {
@@ -4666,7 +4692,7 @@ class ActionHandler {
                     visibleCellsRead = (fast.cells, fast.rows)
                     grownTree[bid] = nowMonotonic
                     ladderSteps.append("pinned\(pinned)→visible-cells")
-                } else if pinned <= 100, let c = chosen,
+                } else if pinned <= 100, !isHomeScreen, let c = chosen,
                    visibleLabelledCoverage(c.body) < Self.treeCoverageThreshold,
                    Self.contentTextCount(c.body, height: pointSize.height) < Self.minTreeTextItems, c.capHit(),
                    let wider = attempt(200),
@@ -5034,6 +5060,10 @@ class ActionHandler {
             // runner outright (EXC_BREAKPOINT in Dictionary.init(dictionaryLiteral:))
             // on the first page_source after the tag was added.
             "source_channel": .string("ax"),
+            // Every internal step that took over 150ms. A read that is slow
+            // everywhere except the fetch is diagnosable from this alone; without
+            // it the only way to find the cost is another build.
+            "slow_parts": .array(readLaps.map { JSONValue.string($0) }),
         ]
         let rootName = body.split(separator: "\n", maxSplits: 1).first.flatMap { line -> String? in
             guard line.hasPrefix("Application"), let r = line.range(of: "label: '") else { return nil }
