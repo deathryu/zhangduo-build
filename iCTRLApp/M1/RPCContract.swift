@@ -127,7 +127,7 @@ enum ZD {
         /// Named `pass`/`fail` rather than `ok`/`failed`: the struct already has
         /// an `ok` property and a same-named static factory invites ambiguity at
         /// every call site.
-        static func pass(_ summary: String, backend: Backend, detail: [String: Any] = [:]) -> Outcome {
+        static func pass(_ summary: String, backend: Backend = .host, detail: [String: Any] = [:]) -> Outcome {
             Outcome(ok: true, backend: backend, summary: summary, detail: detail)
         }
 

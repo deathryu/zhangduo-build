@@ -96,10 +96,16 @@ final class DirectPortProbe: ObservableObject {
                 cont.resume(returning: p)
             }
 
+            // Both budgets are knobs in 调试参数 → 通道探测. The 1.5 s horizon
+            // is the whole basis of the .silent verdict, so it cannot stay a
+            // literal: a channel that waits longer than that to speak looks
+            // identical to a dead one.
+            let silentBudget = Double(ZDParamStore.int("chan_silent_ms")) / 1000.0
+            let connectBudget = Double(ZDParamStore.int("chan_connect_ms")) / 1000.0
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    // Connected. Ask for one byte; silence for 1.5 s means the socket is
+                    // Connected. Ask for one byte; silence for the silent budget means the socket is
                     // open but the peer expects a client handshake first.
                     conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { data, _, isDone, error in
                         if let data, !data.isEmpty {
@@ -119,11 +125,11 @@ final class DirectPortProbe: ObservableObject {
                             finish(Probe(verdict: .silent,
                                          text: "连上后对方立即关闭（未握手就 FIN，\(host)）"))
                         } else {
-                            finish(Probe(verdict: .silent, text: "连上，1.5s 内没有主动数据"))
+                            finish(Probe(verdict: .silent, text: "连上，\(String(format: "%.1f", silentBudget))s 内没有主动数据"))
                         }
                     }
-                    queue.asyncAfter(deadline: .now() + 1.5) {
-                        finish(Probe(verdict: .silent, text: "连上，1.5s 内没有主动数据"))
+                    queue.asyncAfter(deadline: .now() + silentBudget) {
+                        finish(Probe(verdict: .silent, text: "连上，\(String(format: "%.1f", silentBudget))s 内没有主动数据"))
                     }
                 case .waiting(let err), .failed(let err):
                     if #available(iOS 14.2, *), conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
@@ -138,8 +144,8 @@ final class DirectPortProbe: ObservableObject {
                 }
             }
             conn.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 2.5) {
-                finish(Probe(verdict: .refused("timeout"), text: "2.5s 内没有连上"))
+            queue.asyncAfter(deadline: .now() + connectBudget) {
+                finish(Probe(verdict: .refused("timeout"), text: "\(String(format: "%.1f", connectBudget))s 内没有连上"))
             }
         }
     }

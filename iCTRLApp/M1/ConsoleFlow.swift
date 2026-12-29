@@ -63,7 +63,10 @@ final class ConsoleFlow: ObservableObject {
     /// full of labelled elements that look exactly like tappable ones, and the
     /// first run auto-picked the clock at (81, 33). Home screen icons start well
     /// below it.
-    private static let statusBarBottom: Double = 80
+    /// Tunable: 80pt is right for one status-bar height and a guess for the others.
+    private static var statusBarBottom: Double {
+        ZDParamStore.double("flow_status_bar_bottom")
+    }
 
     /// Labels the status bar is made of. The clock arrives as "10:004" — the
     /// time with a badge digit glued on — so this matches a prefix, not an exact
@@ -88,6 +91,13 @@ final class ConsoleFlow: ObservableObject {
         reset()
         defer { running = false }
 
+        // Every step below can be skipped on its own, so the values they hand
+        // to each other are declared here: what step 2 produces, step 3 reads,
+        // and that cannot live inside step 2's branch.
+        let cfg = ZD.ReadConfig.load()
+        var snapshot: [String: Any] = [:]
+        var hit: ZDTree.Hit?
+
         var clock = CFAbsoluteTimeGetCurrent()
         func lap() -> Int {
             let now = CFAbsoluteTimeGetCurrent()
@@ -96,264 +106,297 @@ final class ConsoleFlow: ObservableObject {
             return ms
         }
 
-        // 1 — home first (runner). page_source reads whatever app is in front,
-        // and when this button is pressed that is this console: the tree came
-        // back as this very list, four nodes, no 设置 anywhere in it. Going home
-        // is also what makes the target label mean anything -- it is a home
-        // screen icon name, not the Settings app's own title.
-        clock = CFAbsoluteTimeGetCurrent()
-        do {
-            _ = try await client.call(ZD.Method.home, timeout: 10)
-            record(.home, .pass("已回到主屏（读屏看的是前台 App）。", backend: .runner), elapsed: lap())
-            try? await Task.sleep(nanoseconds: 700_000_000)
-        } catch {
-            record(.home, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
+        if ZDParamStore.bool("flow_skip_home") {
+            record(.home, .pass("已跳过（调试参数）。"), elapsed: 0)
+        } else {
+            // 1 — home first (runner). page_source reads whatever app is in front,
+            // and when this button is pressed that is this console: the tree came
+            // back as this very list, four nodes, no 设置 anywhere in it. Going home
+            // is also what makes the target label mean anything -- it is a home
+            // screen icon name, not the Settings app's own title.
+            clock = CFAbsoluteTimeGetCurrent()
+            do {
+                _ = try await client.call(ZD.Method.home, timeout: 10)
+                record(.home, .pass("已回到主屏（读屏看的是前台 App）。", backend: .runner), elapsed: lap())
+                let settleMs = ZDParamStore.int("flow_home_settle_ms")
+                try? await Task.sleep(nanoseconds: UInt64(max(0, settleMs)) * 1_000_000)
+            } catch {
+                record(.home, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
+            }
         }
 
-        // 2 — read the screen (runner). Dim used to sit right here, and that
-        // was the whole bug: set_brightness is a host call, so it pulls this
-        // console back to the front, and the read that followed described the
-        // console — 86 nodes and 33 OCR lines of its own instructions, with a
-        // console sentence chosen as the tappable element. Dim now runs after
-        // the tap (step 5). A handful of nodes means the app we
-        // were in never left the front — a folder still open, or the App Library
-        // page (which has icons, just not the one asked for). One more Home and a
-        // second read is cheap; asking the user to fix their home screen is not.
-        // Read from UserDefaults at the start of every run: the console's
-        // 「读屏调参」 section writes them, so a changed parameter applies to the
-        // next press of the button instead of the next build.
-        let cfg = ZD.ReadConfig.load()
-        var readParams: [String: Any] = [
-            ZD.Param.maxDepth: cfg.maxDepth,
-            ZD.Param.maxElements: cfg.maxElements,
-            ZD.Param.bundleId: cfg.bundleId,
-            ZD.Param.minNodes: cfg.minNodes,
-        ]
-        if cfg.maxChildren > 0 { readParams[ZD.Param.maxChildren] = cfg.maxChildren }
-        if cfg.visibleOnly { readParams[ZD.Param.visibleOnly] = true }
-        if cfg.skipProbes { readParams[ZD.Param.skipProbes] = true }
-        if !cfg.bounded { readParams[ZD.Param.bounded] = false }
-        if cfg.probeAX { readParams[ZD.Param.probeAX] = true }
+        if ZDParamStore.bool("flow_skip_read") {
+            record(.read, .pass("已跳过（调试参数）。"), elapsed: 0)
+        } else {
+            // 2 — read the screen (runner). Dim used to sit right here, and that
+            // was the whole bug: set_brightness is a host call, so it pulls this
+            // console back to the front, and the read that followed described the
+            // console — 86 nodes and 33 OCR lines of its own instructions, with a
+            // console sentence chosen as the tappable element. Dim now runs after
+            // the tap (step 5). A handful of nodes means the app we
+            // were in never left the front — a folder still open, or the App Library
+            // page (which has icons, just not the one asked for). One more Home and a
+            // second read is cheap; asking the user to fix their home screen is not.
+            // Read from UserDefaults at the start of every run: the console's
+            // 「读屏调参」 section writes them, so a changed parameter applies to the
+            // next press of the button instead of the next build.
+            // cfg comes from the top of run().
+            var readParams: [String: Any] = [
+                ZD.Param.maxDepth: cfg.maxDepth,
+                ZD.Param.maxElements: cfg.maxElements,
+                ZD.Param.bundleId: cfg.bundleId,
+                ZD.Param.minNodes: cfg.minNodes,
+            ]
+            if cfg.maxChildren > 0 { readParams[ZD.Param.maxChildren] = cfg.maxChildren }
+            if cfg.visibleOnly { readParams[ZD.Param.visibleOnly] = true }
+            if cfg.skipProbes { readParams[ZD.Param.skipProbes] = true }
+            if !cfg.bounded { readParams[ZD.Param.bounded] = false }
+            if cfg.probeAX { readParams[ZD.Param.probeAX] = true }
+            // "auto" is the runner's own rule; send nothing and it applies.
+            let ocrMode = ZDParamStore.string("read_ocr_mode")
+            if ocrMode != "auto" { readParams["ocr_mode"] = ocrMode }
 
-        var snapshot: [String: Any] = [:]
-        clock = CFAbsoluteTimeGetCurrent()
-        // The home transition is an animation; reading through it returns the
-        // previous page's tree (four nodes, the app we just left). Waiting costs
-        // less than a second, a re-read costs a lot more.
-        try? await Task.sleep(nanoseconds: UInt64(max(0, cfg.settleMs)) * 1_000_000)
-        for attempt in 1...max(1, cfg.attempts) {
-            do {
-                // Ask for SpringBoard by name. After `home` that IS the front
-                // app; leaving it to the runner's foreground resolution is what
-                // produced a 4-node tree, because on iOS 27 that resolution can
-                // fail and the runner then read its own host app instead.
-                // Every value here comes from 「读屏调参」. max_children 0 is
-                // deliberately absent: the runner decides (50 for SpringBoard).
-                // 1.0.6 sent 800 and the private AX request answered with a root
-                // of four children, so a hard-coded value is not a safe default.
-                snapshot = try await client.call(
-                    ZD.Method.pageSource,
-                    readParams,
-                    timeout: 20
-                )
-                // Not ZDTree.countNodes: that counts dictionaries in the reply,
-                // so adding a diagnostic object bumped it from 4 to 5 and looked
-                // like the tree had grown. These are the numbers that mean
-                // something.
-                let axCount = (snapshot["total_returned"] as? NSNumber)?.intValue ?? 0
-                let ocrCount = (snapshot["ocr_count"] as? NSNumber)?.intValue ?? 0
-                let nodes = axCount + ocrCount
-                if nodes >= 8 || attempt == max(1, cfg.attempts) {
-                    let suffix = attempt > 1 ? "（第二次回主屏后又读了一次）" : ""
-                    // What was actually read, and where the time went: a sparse
-                    // tree means two very different things depending on whether
-                    // the fetch was bounded or fell back to a full snapshot.
-                    var detail: [String: Any] = ["nodes": nodes, "attempt": attempt,
-                                                 "ax_nodes": axCount, "ocr_nodes": ocrCount]
-                    if let from = snapshot["bundle_id_resolved"] as? String { detail["read"] = from }
-                    if let path = snapshot["snapshot_path"] as? String { detail["path"] = path }
-                    if let timing = snapshot["timing"] as? [String: Any] {
-                        // NSNumber, not Int: these come out of a decoded JSON dict.
-                        if let fetch = timing["fetch_ms"] as? NSNumber { detail["fetch_ms"] = fetch.intValue }
-                        if let render = timing["render_ms"] as? NSNumber { detail["render_ms"] = render.intValue }
-                    }
-                    if cfg.dumpSource, let tree = snapshot["source"] as? String, !tree.isEmpty {
-                        // What the tree actually looked like. A four-node reply
-                        // is only diagnosable if you can see the four nodes —
-                        // 600 chars cut the interesting half off last time.
-                        detail["tree_head"] = String(tree.prefix(3000))
-                            .replacingOccurrences(of: "\n", with: " │ ")
-                    }
-                    let path = (detail["path"] as? String) ?? "?"
-                    var cost = (detail["fetch_ms"] as? Int).map { "取树 \($0)ms" } ?? ""
-                    if let render = detail["render_ms"] as? Int {
-                        cost += cost.isEmpty ? "渲染 \(render)ms" : "，渲染 \(render)ms"
-                    }
-                    let fetch = cost.isEmpty ? "" : "，\(cost)"
-                    let split = ocrCount > 0 ? "无障碍 \(axCount) + OCR \(ocrCount)" : "\(axCount)"
-                    record(.read, .pass("读到 \(split) 个节点\(suffix)（\(path)\(fetch)）。",
-                                        backend: .runner,
-                                        detail: detail),
-                           elapsed: lap())
-                    // The probe is the whole point of a diagnostic run, and
-                    // Step.detail is a String the view actually renders — a
-                    // dictionary in `detail` would have been invisible.
-                    if let probe = snapshot["ax_probe"] as? [String: Any] {
-                        var bits: [String] = []
-                        if let v = probe["exists"] as? NSNumber { bits.append("存在=\(v.boolValue ? 1 : 0)") }
-                        if let v = probe["state"] as? NSNumber { bits.append("state=\(v.intValue)") }
-                        if let v = probe["windows"] as? NSNumber { bits.append("窗口=\(v.intValue)") }
-                        if let v = probe["icons"] as? NSNumber { bits.append("图标=\(v.intValue)") }
-                        if let v = probe["snap_nodes"] as? NSNumber { bits.append("快照节点=\(v.intValue)") }
-                        if let v = probe["probe_ms"] as? NSNumber { bits.append("自检\(v.intValue)ms") }
-                        var text = "读屏自检：" + (bits.isEmpty ? "无数据" : bits.joined(separator: "，"))
-                        if let names = probe["icon_labels"] as? [Any], !names.isEmpty {
-                            let joined = names.compactMap { $0 as? String }.prefix(10).joined(separator: "、")
-                            text += "；图标名：\(joined)"
+            clock = CFAbsoluteTimeGetCurrent()
+            // The home transition is an animation; reading through it returns the
+            // previous page's tree (four nodes, the app we just left). Waiting costs
+            // less than a second, a re-read costs a lot more.
+            try? await Task.sleep(nanoseconds: UInt64(max(0, cfg.settleMs)) * 1_000_000)
+            for attempt in 1...max(1, cfg.attempts) {
+                do {
+                    // Ask for SpringBoard by name. After `home` that IS the front
+                    // app; leaving it to the runner's foreground resolution is what
+                    // produced a 4-node tree, because on iOS 27 that resolution can
+                    // fail and the runner then read its own host app instead.
+                    // Every value here comes from 「读屏调参」. max_children 0 is
+                    // deliberately absent: the runner decides (50 for SpringBoard).
+                    // 1.0.6 sent 800 and the private AX request answered with a root
+                    // of four children, so a hard-coded value is not a safe default.
+                    snapshot = try await client.call(
+                        ZD.Method.pageSource,
+                        readParams,
+                        timeout: 20
+                    )
+                    // Not ZDTree.countNodes: that counts dictionaries in the reply,
+                    // so adding a diagnostic object bumped it from 4 to 5 and looked
+                    // like the tree had grown. These are the numbers that mean
+                    // something.
+                    let axCount = (snapshot["total_returned"] as? NSNumber)?.intValue ?? 0
+                    let ocrCount = (snapshot["ocr_count"] as? NSNumber)?.intValue ?? 0
+                    let nodes = axCount + ocrCount
+                    if nodes >= 8 || attempt == max(1, cfg.attempts) {
+                        let suffix = attempt > 1 ? "（第二次回主屏后又读了一次）" : ""
+                        // What was actually read, and where the time went: a sparse
+                        // tree means two very different things depending on whether
+                        // the fetch was bounded or fell back to a full snapshot.
+                        var detail: [String: Any] = ["nodes": nodes, "attempt": attempt,
+                                                     "knobs": ZDParamStore.changedSummary(),
+                                                     "ax_nodes": axCount, "ocr_nodes": ocrCount]
+                        if let from = snapshot["bundle_id_resolved"] as? String { detail["read"] = from }
+                        if let path = snapshot["snapshot_path"] as? String { detail["path"] = path }
+                        if let timing = snapshot["timing"] as? [String: Any] {
+                            // NSNumber, not Int: these come out of a decoded JSON dict.
+                            if let fetch = timing["fetch_ms"] as? NSNumber { detail["fetch_ms"] = fetch.intValue }
+                            if let render = timing["render_ms"] as? NSNumber { detail["render_ms"] = render.intValue }
                         }
-                        if let frames = probe["window_frames"] as? [Any], !frames.isEmpty {
-                            let joined = frames.compactMap { $0 as? String }.joined(separator: " ｜ ")
-                            text += "；窗口框：\(joined)"
+                        if cfg.dumpSource, let tree = snapshot["source"] as? String, !tree.isEmpty {
+                            // What the tree actually looked like. A four-node reply
+                            // is only diagnosable if you can see the four nodes —
+                            // 600 chars cut the interesting half off last time.
+                            detail["tree_head"] = String(tree.prefix(3000))
+                                .replacingOccurrences(of: "\n", with: " │ ")
                         }
-                        record(.read, .pass(text, backend: .runner, detail: ["probe": probe]), elapsed: 0)
-                        if let names = probe["labels"] as? [Any], !names.isEmpty {
-                            let joined = names.compactMap { $0 as? String }.prefix(18).joined(separator: "、")
-                            record(.read, .pass("取到的可点名称：\(joined)", backend: .runner, detail: [:]), elapsed: 0)
+                        let path = (detail["path"] as? String) ?? "?"
+                        var cost = (detail["fetch_ms"] as? Int).map { "取树 \($0)ms" } ?? ""
+                        if let render = detail["render_ms"] as? Int {
+                            cost += cost.isEmpty ? "渲染 \(render)ms" : "，渲染 \(render)ms"
                         }
+                        let fetch = cost.isEmpty ? "" : "，\(cost)"
+                        let split = ocrCount > 0 ? "无障碍 \(axCount) + OCR \(ocrCount)" : "\(axCount)"
+                        record(.read, .pass("读到 \(split) 个节点\(suffix)（\(path)\(fetch)）。",
+                                            backend: .runner,
+                                            detail: detail),
+                               elapsed: lap())
+                        // The probe is the whole point of a diagnostic run, and
+                        // Step.detail is a String the view actually renders — a
+                        // dictionary in `detail` would have been invisible.
+                        if let probe = snapshot["ax_probe"] as? [String: Any] {
+                            var bits: [String] = []
+                            if let v = probe["exists"] as? NSNumber { bits.append("存在=\(v.boolValue ? 1 : 0)") }
+                            if let v = probe["state"] as? NSNumber { bits.append("state=\(v.intValue)") }
+                            if let v = probe["windows"] as? NSNumber { bits.append("窗口=\(v.intValue)") }
+                            if let v = probe["icons"] as? NSNumber { bits.append("图标=\(v.intValue)") }
+                            if let v = probe["snap_nodes"] as? NSNumber { bits.append("快照节点=\(v.intValue)") }
+                            if let v = probe["probe_ms"] as? NSNumber { bits.append("自检\(v.intValue)ms") }
+                            var text = "读屏自检：" + (bits.isEmpty ? "无数据" : bits.joined(separator: "，"))
+                            if let names = probe["icon_labels"] as? [Any], !names.isEmpty {
+                                let joined = names.compactMap { $0 as? String }.prefix(10).joined(separator: "、")
+                                text += "；图标名：\(joined)"
+                            }
+                            if let frames = probe["window_frames"] as? [Any], !frames.isEmpty {
+                                let joined = frames.compactMap { $0 as? String }.joined(separator: " ｜ ")
+                                text += "；窗口框：\(joined)"
+                            }
+                            record(.read, .pass(text, backend: .runner, detail: ["probe": probe]), elapsed: 0)
+                            if let names = probe["labels"] as? [Any], !names.isEmpty {
+                                let joined = names.compactMap { $0 as? String }.prefix(18).joined(separator: "、")
+                                record(.read, .pass("取到的可点名称：\(joined)", backend: .runner, detail: [:]), elapsed: 0)
+                            }
+                        }
+                        // The tree itself. Outcome.detail is a dictionary the view
+                        // never renders — Step.detail is the String it does, which
+                        // is why 「结果附读屏原文」 has been silent for three builds.
+                        if cfg.dumpSource, let tree = snapshot["source"] as? String, !tree.isEmpty {
+                            let keep = min(tree.count, 2500)
+                            let head = String(tree.prefix(keep))
+                                .replacingOccurrences(of: "\n", with: " │ ")
+                            record(.read, .pass("读屏原文（前\(keep)字）：\(head)",
+                                                backend: .runner, detail: [:]), elapsed: 0)
+                        }
+                        break
                     }
-                    // The tree itself. Outcome.detail is a dictionary the view
-                    // never renders — Step.detail is the String it does, which
-                    // is why 「结果附读屏原文」 has been silent for three builds.
-                    if cfg.dumpSource, let tree = snapshot["source"] as? String, !tree.isEmpty {
-                        let keep = min(tree.count, 2500)
-                        let head = String(tree.prefix(keep))
-                            .replacingOccurrences(of: "\n", with: " │ ")
-                        record(.read, .pass("读屏原文（前\(keep)字）：\(head)",
-                                            backend: .runner, detail: [:]), elapsed: 0)
-                    }
+                    // Wait for the page instead of pressing Home again: Home
+                    // restarts the very animation we just waited out, and a read
+                    // through it returns the previous page's four nodes.
+                    try? await Task.sleep(nanoseconds: UInt64(max(0, cfg.retryMs)) * 1_000_000)
+                } catch {
+                    record(.read, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
                     break
                 }
-                // Wait for the page instead of pressing Home again: Home
-                // restarts the very animation we just waited out, and a read
-                // through it returns the previous page's four nodes.
-                try? await Task.sleep(nanoseconds: UInt64(max(0, cfg.retryMs)) * 1_000_000)
-            } catch {
-                record(.read, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
-                break
             }
         }
 
-        // 3 — locate (pure local work on the reply)
-        clock = CFAbsoluteTimeGetCurrent()
-        var hit: ZDTree.Hit?
-        let wanted = targetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if snapshot.isEmpty {
-            record(.locate, .fail("没有读屏结果，无法定位。", backend: .runner), elapsed: lap())
-        } else if !wanted.isEmpty, let found = ZDTree.firstNode(label: wanted, in: snapshot) {
-            hit = found
-            record(.locate,
-                   .pass("命中「\(found.label)」中心 (\(Int(found.x)), \(Int(found.y)))。",
-                       backend: .runner,
-                       detail: ["x": found.x, "y": found.y, "label": found.label]),
-                   elapsed: lap())
-        } else if wanted.isEmpty {
-            // No target given: take a real element off this screen rather than
-            // fail over which page the phone was on.
-            // A home screen read should only ever offer app names. If the flow
-            // ever runs while this console is in front again, sentences like
-            // "未指定目标，自动选中…" must not become the tap target: app names are
-            // short and carry no sentence punctuation.
-            let homeRead = (snapshot["bundle_id_resolved"] as? String) == ZD.springBoard
-            let pool = ZDTree.candidateHits(in: snapshot, limit: 60).filter { candidate in
-                candidate.y > Self.statusBarBottom
-                    && !Self.looksLikeChrome(candidate.label)
-                    && !Self.bannedWords.contains { candidate.label.contains($0) }
-                    && (!homeRead || (candidate.label.count <= 12
-                        && !candidate.label.contains("，")
-                        && !candidate.label.contains("。")))
-            }
-            // An icon is what a home screen is made of; the type is the runner's
-            // own classification, so this is not a guess about labels.
-            let picked = pool.first { candidate in
-                Self.preferredLabels.contains { candidate.label.contains($0) }
-            } ?? pool.first { $0.type.lowercased().contains("icon") }
-                ?? pool.first { $0.type.lowercased().contains("button") }
-                ?? pool.first
-            if let found = picked {
+        if ZDParamStore.bool("flow_skip_locate") {
+            record(.locate, .pass("已跳过（调试参数）。"), elapsed: 0)
+        } else {
+            // 3 — locate (pure local work on the reply)
+            clock = CFAbsoluteTimeGetCurrent()
+            let wanted = targetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if snapshot.isEmpty {
+                record(.locate, .fail("没有读屏结果，无法定位。", backend: .runner), elapsed: lap())
+            } else if !wanted.isEmpty, let found = ZDTree.firstNode(label: wanted, in: snapshot) {
                 hit = found
                 record(.locate,
-                       .pass("未指定目标，自动选中「\(found.label)」中心 (\(Int(found.x)), \(Int(found.y)))。",
+                       .pass("命中「\(found.label)」中心 (\(Int(found.x)), \(Int(found.y)))。",
                            backend: .runner,
-                           detail: ["x": found.x, "y": found.y, "label": found.label, "auto": true]),
+                           detail: ["x": found.x, "y": found.y, "label": found.label]),
                        elapsed: lap())
-            } else {
-                record(.locate, .fail("目标留空，这次读屏里也没有可点的元素（\(ZDTree.countNodes(in: snapshot)) 个节点）。",
-                                      backend: .runner),
-                       elapsed: lap())
-            }
-        } else {
-            var why = "读屏结果里没有标签含「\(wanted)」的可点击元素。把目标留空可自动选一个。"
-            let names = ZDTree.candidateLabels(in: snapshot, limit: 10)
-            if names.isEmpty {
-                why += " 这次一个带坐标的元素都没读到，前台可能不是主屏或读屏被拒。"
-            } else {
-                why += " 当时读到的元素：" + names.joined(separator: "／")
-            }
-            record(.locate, .fail(why, backend: .runner), elapsed: lap())
-        }
-
-        // 4 — tap (runner)
-        clock = CFAbsoluteTimeGetCurrent()
-        if let target = hit {
-            do {
-                // An OCR hit is text, and on the home screen that text is the
-                // app's name under its icon: tapping the text taps nothing. The
-                // icon sits above it, so the tap moves up before it lands.
-                var tapX = target.x
-                var tapY = target.y
-                var shifted = false
-                if target.type.lowercased().contains("ocr"), cfg.iconTapOffset > 0 {
-                    let raised = target.y - cfg.iconTapOffset
-                    if raised > Self.statusBarBottom + 4 { tapY = raised; shifted = true }
+            } else if wanted.isEmpty {
+                // No target given: take a real element off this screen rather than
+                // fail over which page the phone was on.
+                // A home screen read should only ever offer app names. If the flow
+                // ever runs while this console is in front again, sentences like
+                // "未指定目标，自动选中…" must not become the tap target: app names are
+                // short and carry no sentence punctuation.
+                let homeRead = (snapshot["bundle_id_resolved"] as? String) == ZD.springBoard
+                    && ZDParamStore.bool("read_guard_home")
+                let pool = ZDTree.candidateHits(in: snapshot, limit: 60).filter { candidate in
+                    candidate.y > Self.statusBarBottom
+                        && !Self.looksLikeChrome(candidate.label)
+                        && !Self.bannedWords.contains { candidate.label.contains($0) }
+                        && (!homeRead || (candidate.label.count <= ZDParamStore.int("read_guard_max_len")
+                            && !candidate.label.contains("，")
+                            && !candidate.label.contains("。")))
                 }
-                let reply = try await client.call(
-                    ZD.Method.tap,
-                    [ZD.Param.x: tapX, ZD.Param.y: tapY],
-                    timeout: 20
-                )
-                var text = "已点击 (\(Int(tapX)), \(Int(tapY)))"
-                if shifted { text += "（按「图标在文字上方」上移了 \(Int(cfg.iconTapOffset))pt）" }
-                if let settle = reply["settle"] as? [String: Any], let stable = settle["stable"] as? Bool {
-                    text += stable ? "，页面已稳定。" : "，页面仍在变化。"
+                // An icon is what a home screen is made of; the type is the runner's
+                // own classification, so this is not a guess about labels.
+                let picked = pool.first { candidate in
+                    Self.preferredLabels.contains { candidate.label.contains($0) }
+                } ?? pool.first { $0.type.lowercased().contains("icon") }
+                    ?? pool.first { $0.type.lowercased().contains("button") }
+                    ?? pool.first
+                if let found = picked {
+                    hit = found
+                    record(.locate,
+                           .pass("未指定目标，自动选中「\(found.label)」中心 (\(Int(found.x)), \(Int(found.y)))。",
+                               backend: .runner,
+                               detail: ["x": found.x, "y": found.y, "label": found.label, "auto": true]),
+                           elapsed: lap())
                 } else {
-                    text += "。"
+                    record(.locate, .fail("目标留空，这次读屏里也没有可点的元素（\(ZDTree.countNodes(in: snapshot)) 个节点）。",
+                                          backend: .runner),
+                           elapsed: lap())
                 }
-                record(.tap, .pass(text, backend: .runner), elapsed: lap())
-            } catch {
-                record(.tap, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
+            } else {
+                var why = "读屏结果里没有标签含「\(wanted)」的可点击元素。把目标留空可自动选一个。"
+                let names = ZDTree.candidateLabels(in: snapshot, limit: 10)
+                if names.isEmpty {
+                    why += " 这次一个带坐标的元素都没读到，前台可能不是主屏或读屏被拒。"
+                } else {
+                    why += " 当时读到的元素：" + names.joined(separator: "／")
+                }
+                record(.locate, .fail(why, backend: .runner), elapsed: lap())
             }
-        } else {
-            record(.tap, .fail("跳过：第 3 步没有可点击目标。", backend: .runner), elapsed: lap())
         }
 
-        // 5 — dim (host). Deliberately after the tap: see step 2.
-        clock = CFAbsoluteTimeGetCurrent()
-        record(.dim, caps.setBrightness(dimLevel), elapsed: lap())
+        if ZDParamStore.bool("flow_skip_tap") {
+            record(.tap, .pass("已跳过（调试参数）。"), elapsed: 0)
+        } else {
+            // 4 — tap (runner)
+            clock = CFAbsoluteTimeGetCurrent()
+            if let target = hit {
+                do {
+                    // An OCR hit is text, and on the home screen that text is the
+                    // app's name under its icon: tapping the text taps nothing. The
+                    // icon sits above it, so the tap moves up before it lands.
+                    var tapX = target.x
+                    var tapY = target.y
+                    var shifted = false
+                    if target.type.lowercased().contains("ocr"), cfg.iconTapOffset > 0 {
+                        let raised = target.y - cfg.iconTapOffset
+                        if raised > Self.statusBarBottom + 4 { tapY = raised; shifted = true }
+                    }
+                    let reply = try await client.call(
+                        ZD.Method.tap,
+                        [ZD.Param.x: tapX, ZD.Param.y: tapY],
+                        timeout: 20
+                    )
+                    var text = "已点击 (\(Int(tapX)), \(Int(tapY)))"
+                    if shifted { text += "（按「图标在文字上方」上移了 \(Int(cfg.iconTapOffset))pt）" }
+                    if let settle = reply["settle"] as? [String: Any], let stable = settle["stable"] as? Bool {
+                        text += stable ? "，页面已稳定。" : "，页面仍在变化。"
+                    } else {
+                        text += "。"
+                    }
+                    record(.tap, .pass(text, backend: .runner), elapsed: lap())
+                } catch {
+                    record(.tap, .fail(ZD.describe(error), backend: .runner), elapsed: lap())
+                }
+            } else {
+                record(.tap, .fail("跳过：第 3 步没有可点击目标。", backend: .runner), elapsed: lap())
+            }
+        }
 
-        // 6 — keep awake (host; the runner cannot, see A3)
-        clock = CFAbsoluteTimeGetCurrent()
-        record(.keepAwake, caps.setKeepAwake(true), elapsed: lap())
+        if ZDParamStore.bool("flow_skip_dim") {
+            record(.dim, .pass("已跳过（调试参数）。"), elapsed: 0)
+        } else {
+            // 5 — dim (host). Deliberately after the tap: see step 2.
+            clock = CFAbsoluteTimeGetCurrent()
+            record(.dim, caps.setBrightness(dimLevel), elapsed: lap())
+        }
 
-        // 7 — restore, unconditionally
-        clock = CFAbsoluteTimeGetCurrent()
-        let brightnessBack = caps.restoreBrightness()
-        let awakeBack = caps.setKeepAwake(false)
-        let restoreOK = brightnessBack.ok && awakeBack.ok
-        record(.restore,
-               restoreOK
-                   ? .pass("亮度已恢复，常亮已关。", backend: .host, detail: brightnessBack.detail)
-                   : .fail("恢复不完整：\(brightnessBack.summary) / \(awakeBack.summary)", backend: .host),
-               elapsed: lap())
+        if ZDParamStore.bool("flow_skip_keepawake") {
+            record(.keepAwake, .pass("已跳过（调试参数）。"), elapsed: 0)
+        } else {
+            // 6 — keep awake (host; the runner cannot, see A3)
+            clock = CFAbsoluteTimeGetCurrent()
+            record(.keepAwake, caps.setKeepAwake(true), elapsed: lap())
+        }
+
+        if ZDParamStore.bool("flow_skip_restore") {
+            record(.restore, .pass("已跳过（调试参数）——亮度和常亮都没有恢复。"), elapsed: 0)
+        } else {
+            // 7 — restore, unconditionally
+            clock = CFAbsoluteTimeGetCurrent()
+            let brightnessBack = caps.restoreBrightness()
+            let awakeBack = caps.setKeepAwake(false)
+            let restoreOK = brightnessBack.ok && awakeBack.ok
+            record(.restore,
+                   restoreOK
+                       ? .pass("亮度已恢复，常亮已关。", backend: .host, detail: brightnessBack.detail)
+                       : .fail("恢复不完整：\(brightnessBack.summary) / \(awakeBack.summary)", backend: .host),
+                   elapsed: lap())
+        }
+
     }
 
     private func record(_ phase: Phase, _ outcome: ZD.Outcome, elapsed: Int) {

@@ -21,22 +21,8 @@ struct ConsoleView: View {
     @State private var banner: String?
     @State private var clipboardText: String?
 
-    // Read tuning. Same keys ZD.ReadConfig.load() reads, so a change here is
-    // live on the next run — no rebuild, no reinstall.
-    @AppStorage("read_bundle_id") private var readBundleId = "com.apple.springboard"
-    @AppStorage("read_max_depth") private var readMaxDepth = 12
-    @AppStorage("read_max_elements") private var readMaxElements = 400
-    @AppStorage("read_max_children") private var readMaxChildren = 0
-    @AppStorage("read_min_nodes") private var readMinNodes = 12
-    @AppStorage("read_attempts") private var readAttempts = 2
-    @AppStorage("read_settle_ms") private var readSettleMs = 500
-    @AppStorage("read_retry_ms") private var readRetryMs = 1200
-    @AppStorage("read_visible_only") private var readVisibleOnly = false
-    @AppStorage("read_skip_probes") private var readSkipProbes = true
-    @AppStorage("read_dump_source") private var readDumpSource = false
-    @AppStorage("read_bounded") private var readBounded = true
-    @AppStorage("read_probe_ax") private var readProbeAX = false
-    @AppStorage("read_icon_offset") private var readIconOffset = 45.0
+    // Every tunable comes from ZDParamStore now: one list, controls generated
+    // from it, so a new parameter needs no UI change.
 
     var body: some View {
         Form {
@@ -54,7 +40,7 @@ struct ConsoleView: View {
             awakeSection
             clipboardSection
             flowSection
-            readTuningSection
+            debugSection
         }
         .navigationTitle("掌舵控制台")
         .navigationBarTitleDisplayMode(.inline)
@@ -272,41 +258,23 @@ struct ConsoleView: View {
     /// them one at a time — child cap, depth, retry count, waits, which probes
     /// run — and every guess cost a CI run plus three reinstalls. Adjustable
     /// here, they cost one tap.
-    private var readTuningSection: some View {
+    private var debugSection: some View {
         Section {
-            DisclosureGroup("读屏调参") {
-                HStack {
-                    Text("bundle_id")
-                    Spacer()
-                    TextField("com.apple.springboard", text: $readBundleId)
-                        .multilineTextAlignment(.trailing)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                        .font(.footnote.monospaced())
+            DisclosureGroup("调试参数") {
+                ForEach(ZDParamStore.groups(), id: \.self) { group in
+                    DisclosureGroup(group) {
+                        ForEach(ZDParamStore.specs(in: group)) { spec in
+                            ZDParamRow(spec: spec)
+                        }
+                    }
                 }
-                Stepper("max_depth：\(readMaxDepth)", value: $readMaxDepth, in: 4...40)
-                Stepper("max_elements：\(readMaxElements)", value: $readMaxElements, in: 100...4000, step: 100)
-                Stepper("max_children：\(readMaxChildren == 0 ? "自动" : String(readMaxChildren))",
-                        value: $readMaxChildren, in: 0...2000, step: 50)
-                Stepper("节点下限，低于则重取：\(readMinNodes)", value: $readMinNodes, in: 0...60)
-                Stepper("最多读几次：\(readAttempts)", value: $readAttempts, in: 1...4)
-                Stepper("读前等待：\(readSettleMs) ms", value: $readSettleMs, in: 0...3000, step: 100)
-                Stepper("重试等待：\(readRetryMs) ms", value: $readRetryMs, in: 0...5000, step: 100)
-                Toggle("bounded 取树", isOn: $readBounded)
-                Toggle("读屏自检（探目标与图标查询）", isOn: $readProbeAX)
-                HStack {
-                    Text("图标在文字上方")
-                    Spacer()
-                    TextField("pt", value: $readIconOffset, format: .number)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 70)
+                Button("全部恢复默认") {
+                    ZDParamStore.resetAll()
                 }
-                Toggle("只读屏幕内（visible_only）", isOn: $readVisibleOnly)
-                Toggle("跳过 scroll_position / keyboard 探测", isOn: $readSkipProbes)
-                Toggle("结果里附读屏原文（前 600 字）", isOn: $readDumpSource)
+                .foregroundColor(.red)
             }
         } footer: {
-            Text("直接进 page_source 请求，改完点「跑一遍端到端」就生效，不用重装。max_children 填 0 表示交给 Runner 自己定（SpringBoard 用 50；1.0.6 试过 800，私有接口返回的是一棵只剩 4 个节点的树）。关掉 bounded 就走全量快照那条路：慢，但和 bounded 是两条独立通道，主屏读不全时可以拿它做对照。打开「读屏自检」会在读完之后再探一次目标本身：是否存在、状态、窗口数、图标查询能拿到几个、各自叫什么。主屏的无障碍树是空壳（只有 Application/Window/Other，没有名字），所以主屏一律改用 OCR 读屏；点 OCR 到的文字时自动上移「图标在文字上方」这个距离，落到图标本体上。")
+            Text("这张面板由参数清单生成，改完点「跑一遍端到端」就是新值，不用重装。当前偏离默认的项会跟着读屏那一步一起记下来，方便对照两次结果。要注意的是：这里只覆盖已有参数——真加了新逻辑、新参数，还是得重装一次，之后才进这张面板。")
         }
     }
 

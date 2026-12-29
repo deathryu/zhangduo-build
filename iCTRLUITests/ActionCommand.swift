@@ -41,6 +41,9 @@ struct ActionCommand {
     var minNodes: Int?
     var bounded: Bool?
     var probeAX: Bool?
+    /// "auto" (the rule: OCR when the tree shows nothing on screen),
+    /// "always", or "never". Chosen in the console, per read.
+    var ocrMode: String?
     // screenshot encoding
     var format: String?
     var quality: Double?
@@ -104,6 +107,7 @@ struct ActionCommand {
         self.minNodes = params?["min_nodes"]?.intValue
         self.bounded = params?["bounded"]?.boolValue
         self.probeAX = params?["probe_ax"]?.boolValue
+        self.ocrMode = params?["ocr_mode"]?.stringValue
         // filter can be a nested object {type,label,text} or top-level keys.
         let filter = params?["filter"]?.objectValue
         self.filterType = filter?["type"]?.stringValue ?? params?["filter_type"]?.stringValue

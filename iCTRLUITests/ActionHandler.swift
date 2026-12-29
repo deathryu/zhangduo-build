@@ -5038,8 +5038,23 @@ class ActionHandler {
         // the flat shape ZDTree already resolves, so the console's locator can
         // use them with no change at all.
         // Same rule for any page whose tree exposes nothing on screen.
-        if ocrFallback == nil, isHomeScreen || visibleLabelledCoverage(body) < 0.05 {
-            ocrFallback = runOCR(query: nil, fast: false, minConfidence: 0.3)
+        // 1.0.15: whether OCR runs at all is a request parameter now (console:
+        // 调试参数 → OCR 读屏模式). auto = the rule above; always = every read,
+        // even a healthy tree; never = the tree is all you get. The two extremes
+        // exist because they answer different questions: always prices the OCR
+        // path on pages that need none, never prices the tree on a page it
+        // cannot read — and only one of those two numbers is the real one.
+        switch cmd.ocrMode ?? "auto" {
+        case "never":
+            ocrFallback = nil
+        case "always":
+            if ocrFallback == nil {
+                ocrFallback = runOCR(query: nil, fast: false, minConfidence: 0.3)
+            }
+        default:
+            if ocrFallback == nil, isHomeScreen || visibleLabelledCoverage(body) < 0.05 {
+                ocrFallback = runOCR(query: nil, fast: false, minConfidence: 0.3)
+            }
         }
 
         // ── AX self-check ───────────────────────────────────────────────
