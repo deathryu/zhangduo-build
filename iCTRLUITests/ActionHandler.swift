@@ -1620,7 +1620,20 @@ class ActionHandler {
     /// The whole call — action plus settle — ends by this, under the 6s limit.
     private static let settleCallBudget = 4.3
 
+    /// Reads that may share one tree walk within a single turn.
+    private static let cacheSafeMethods: Set<String> = [
+        "page_signature", "page_diff", "chat_anchors",
+    ]
+
     private func dispatchInner(method: String, cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        // One page read is reused for a moment so a turn that asks for the
+        // signature, the diff and the anchors pays one tree walk instead of
+        // three (1.7-1.9s each on a long chat page). Anything that can change
+        // the screen drops the cache first, so a diff taken after a tap is
+        // never compared against a read taken before the tap.
+        if !Self.cacheSafeMethods.contains(method) {
+            Self.pageCache = nil
+        }
         switch method {
         case "device_info":
             return deviceInfo()
@@ -9577,24 +9590,79 @@ class ActionHandler {
     /// One read of the hierarchy, with every number blanked out. Frames, addresses and
     /// counters change on every read, so stripping them is what makes two reads of the
     /// same screen comparable at all.
+    ///
     /// Fast page text source: a single snapshot() plus a bounded local walk.
-    /// `debugDescription` re-queries and serializes the whole tree and blocked
-    /// for ~26s on real pages, so it is kept only as a last-resort fallback.
-    private func pageLines(_ bundleId: String, maxDepth: Int = 40, maxElements: Int = 800) -> [String] {
+    /// `debugDescription` re-queries and serializes the whole tree and blocked for
+    /// ~26s on real pages, so it is kept only as a last-resort fallback.
+    private struct PageRead {
+        let text: String
+        let rawLines: [String]
+        let snapshotMs: Double
+        let walkMs: Double
+        let cached: Bool
+        let nodes: Int
+    }
+
+    /// A turn asks about the same screen two or three times (signature, then diff,
+    /// then anchors). Fetching the tree again for each read is what made a long chat
+    /// page cost ~1.7s per call, so one read is reused inside this window.
+    /// fresh=true always pays for a new fetch.
+    private static var pageCache: (bundle: String, cap: Int, at: TimeInterval, read: PageRead)?
+    private static var pageCacheMs: Double = 700
+
+    /// Depth-first lines straight into one array.
+    ///
+    /// renderSnapshotInto builds a fresh array per node and copies its whole subtree
+    /// upwards on the way out — right for one page_source render with a filter and a
+    /// viewport, but wasteful on the 800-node pages these reads hit, which is part of
+    /// why a long chat page cost more than the home screen.
+    private func collectLines(_ s: XCUIElementSnapshot, depth: Int, maxDepth: Int,
+                              cap: Int, out: inout [String]) {
+        if out.count >= cap { return }
+        let indent = String(repeating: "  ", count: min(depth, 12))
+        out.append(indent + describeSnapshot(s))
+        if depth >= maxDepth { return }
+        for child in s.children {
+            if out.count >= cap { return }
+            collectLines(child, depth: depth + 1, maxDepth: maxDepth, cap: cap, out: &out)
+        }
+    }
+
+    private func pageRead(_ bundleId: String, fresh: Bool = false,
+                          maxNodes: Int = 800, maxDepth: Int = 40) -> PageRead {
+        if !fresh, Self.pageCacheMs > 0, let c = Self.pageCache,
+           c.bundle == bundleId, c.cap == maxNodes,
+           nowMonotonic - c.at < Self.pageCacheMs / 1000.0 {
+            return PageRead(text: c.read.text, rawLines: c.read.rawLines,
+                            snapshotMs: 0, walkMs: 0, cached: true, nodes: c.read.nodes)
+        }
+        let t0 = nowMonotonic
         let app = XCUIApplication(bundleIdentifier: bundleId)
-        guard let root = try? app.snapshot() else { return [] }
-        var lines: [String] = []
-        var localCount = 0
-        var globalCount = 0
-        var truncated = false
-        var seenFrames = Set<String>()
-        _ = renderSnapshotInto(root, depth: 0, maxDepth: maxDepth, maxElements: maxElements,
-                               filter: SnapshotFilter(type: nil, label: nil, text: nil),
-                               cullToViewport: false, viewportRect: .null,
-                               lines: &lines, localCount: &localCount,
-                               globalCount: &globalCount, truncated: &truncated,
-                               seenFrames: &seenFrames)
-        return lines
+        var rawLines: [String] = []
+        if let root = try? app.snapshot() {
+            let snapshotMs = nowMonotonic - t0
+            rawLines.reserveCapacity(min(maxNodes, 1000))
+            collectLines(root, depth: 0, maxDepth: maxDepth, cap: maxNodes, out: &rawLines)
+            let read = PageRead(text: blankedNumbers(rawLines.joined(separator: "\n")),
+                                rawLines: rawLines,
+                                snapshotMs: snapshotMs * 1000,
+                                walkMs: (nowMonotonic - t0 - snapshotMs) * 1000,
+                                cached: false,
+                                nodes: rawLines.count)
+            Self.pageCache = (bundleId, maxNodes, nowMonotonic, read)
+            return read
+        }
+        let snapshotMs = nowMonotonic - t0
+        let dd = app.debugDescription
+        if !dd.isEmpty { rawLines = dd.split(separator: "\n").map(String.init) }
+        let read = PageRead(text: blankedNumbers(rawLines.joined(separator: "\n")),
+                            rawLines: rawLines,
+                            snapshotMs: snapshotMs * 1000,
+                            walkMs: 0,
+                            cached: false,
+                            nodes: rawLines.count)
+        Self.pageCache = (bundleId, maxNodes, nowMonotonic, read)
+        return read
     }
 
     /// Every number blanked out, so two reads of the same screen compare equal.
@@ -9605,22 +9673,6 @@ class ActionHandler {
         return re.stringByReplacingMatches(in: raw, options: [],
                                            range: NSRange(raw.startIndex..<raw.endIndex, in: raw),
                                            withTemplate: "#")
-    }
-
-    /// One read: the number-blanked text for hashing plus the readable lines for
-    /// evidence. chat_anchors needs both, and taking a second snapshot for the
-    /// readable copy would double the cost of the call.
-    private func pageTextAndLines(_ bundleId: String) -> (text: String, rawLines: [String]) {
-        var rawLines = pageLines(bundleId)
-        if rawLines.isEmpty {
-            let dd = XCUIApplication(bundleIdentifier: bundleId).debugDescription
-            if !dd.isEmpty { rawLines = dd.split(separator: "\n").map(String.init) }
-        }
-        return (blankedNumbers(rawLines.joined(separator: "\n")), rawLines)
-    }
-
-    private func pageText(_ bundleId: String) -> String {
-        return pageTextAndLines(bundleId).text
     }
 
     private func pageHash(_ s: String) -> String {
@@ -9634,8 +9686,12 @@ class ActionHandler {
 
     private func pageSignature(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         let t0 = nowMonotonic
+        let p = cmd.rawParams ?? [:]
         let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
-        let norm = pageText(bundle)
+        let fresh = p["fresh"]?.boolValue == true
+        let maxNodes = min(max(p["max_nodes"]?.intValue ?? 800, 100), 2000)
+        let read = pageRead(bundle, fresh: fresh, maxNodes: maxNodes)
+        let norm = read.text
         let lines = norm.split(separator: "\n")
         let limit = min(max(cmd.maxElements ?? 30, 1), 200)
 
@@ -9667,7 +9723,11 @@ class ActionHandler {
             "bundle": .string(bundle),
             "lines": .int(lines.count),
             "chars": .int(norm.count),
+            "nodes": .int(read.nodes),
             "anchors": .array(anchors),
+            "snapshot_ms": .int(Int(read.snapshotMs.rounded())),
+            "walk_ms": .int(Int(read.walkMs.rounded())),
+            "cached": .bool(read.cached),
             "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
         ], nil)
     }
@@ -9678,7 +9738,12 @@ class ActionHandler {
         let p = cmd.rawParams ?? [:]
         let mode = (p["mode"]?.stringValue ?? "diff").lowercased()
         let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
-        let norm = pageText(bundle)
+        // A diff is a read of "now". It may reuse the read this turn already
+        // took, because dispatchInner drops the cache on every action: if
+        // anything touched the screen since, this is a new read anyway.
+        // fresh=true still forces one for a page that animates on its own.
+        let read = pageRead(bundle, fresh: p["fresh"]?.boolValue == true)
+        let norm = read.text
         let key = Self.pageBaselinePrefix + bundle
         let defaults = UserDefaults.standard
 
@@ -9719,6 +9784,9 @@ class ActionHandler {
             "signature_before": .string(pageHash(base)),
             "signature_after": .string(pageHash(norm)),
             "committed": .bool(commit),
+            "snapshot_ms": .int(Int(read.snapshotMs.rounded())),
+            "nodes": .int(read.nodes),
+            "cached": .bool(read.cached),
         ], nil)
     }
 
@@ -9728,8 +9796,26 @@ class ActionHandler {
         let label: String
         let value: String
         let id: String
-        let at: String
+        let x: Double
+        let y: Double
+        let w: Double
+        let h: Double
+        var at: String { "\(Int(x)), \(Int(y))" }
+        var bottom: Double { y + h }
     }
+
+    /// Types that carry text rather than being a control. A chat transcript is all
+    /// StaticText/TextView, so a pool of controls automatically ignores the
+    /// conversation and only sees buttons, cells and images.
+    /// A chat bubble carries its whole message as one label, and our own
+    /// conversation names every word these anchors look for ("mic", "send",
+    /// "文件卡"), so a long label is never evidence. Real controls on an input
+    /// row are short: "发送", "Stop", "报告.pdf".
+    private static let maxAnchorLabel = 40
+
+    private static let textNodeTypes: Set<String> = [
+        "StaticText", "TextView", "TextField", "SecureTextField", "SearchField",
+    ]
 
     private static func parseRenderedNodes(_ lines: [String]) -> [RenderedNode] {
         var out: [RenderedNode] = []
@@ -9738,11 +9824,18 @@ class ActionHandler {
             let t = line.trimmingCharacters(in: .whitespaces)
             guard !t.isEmpty else { continue }
             let type = String(t.prefix(while: { $0 != "," }))
+            var frame: [Double] = []
+            if let r = t.range(of: "{{", options: .backwards) {
+                frame = Self.numbersIn(String(t[r.upperBound...]))
+            }
             out.append(RenderedNode(type: type,
                                     label: Self.quotedField(t, "label: '"),
                                     value: Self.quotedField(t, "value: '"),
                                     id: Self.quotedField(t, "id: '"),
-                                    at: Self.frameField(t)))
+                                    x: frame.count > 0 ? frame[0] : 0,
+                                    y: frame.count > 1 ? frame[1] : 0,
+                                    w: frame.count > 2 ? frame[2] : 0,
+                                    h: frame.count > 3 ? frame[3] : 0))
         }
         return out
     }
@@ -9754,11 +9847,19 @@ class ActionHandler {
         return String(rest[..<end])
     }
 
-    /// "{{12, 340}, {40, 20}}" → "12, 340", so a hit can be tapped by coordinate.
-    private static func frameField(_ line: String) -> String {
-        guard let open = line.range(of: "{{") else { return "" }
-        guard let close = line.range(of: "}", range: open.upperBound..<line.endIndex) else { return "" }
-        return String(line[open.upperBound..<close.lowerBound])
+    private static func numbersIn(_ s: String) -> [Double] {
+        var out: [Double] = []
+        var cur = ""
+        for ch in s {
+            if ch.isNumber || ch == "-" || ch == "." {
+                cur.append(ch)
+            } else if !cur.isEmpty {
+                if let v = Double(cur) { out.append(v) }
+                cur = ""
+            }
+        }
+        if !cur.isEmpty, let v = Double(cur) { out.append(v) }
+        return out
     }
 
     /// Chinese has no word boundaries, so those words match as substrings. Latin
@@ -9793,53 +9894,55 @@ class ActionHandler {
         return false
     }
 
-    /// One read answers the per-turn chat questions, with evidence.
+    /// One read answers the per-turn chat questions, with evidence, scoped by zone.
     ///
-    /// The first version searched the whole rendered page for bare words, which
-    /// made it wrong in both directions: the home screen's 文件 app icon passed
-    /// its own icon label off as a file card, and a chat page with no send button
-    /// (idle mic in the field) came back all-false with nothing to show why.
-    /// Matching is per element and type-aware now: icons and app/window roots are
-    /// skipped, a file card has to be a control rather than a run of text that
-    /// mentions files, and every answer carries the lines it was based on, so a
-    /// surprise can be checked instead of guessed at.
+    /// Searching every element made the transcript answer the questions: a message
+    /// saying "stop" or "send" lit those anchors up, and a chat about file cards set
+    /// file_card. The anchors that belong to the input row now come from the bottom
+    /// band of the screen and only from controls, so conversation text can never be
+    /// the evidence. file_card stays screen-wide but is restricted to controls, which
+    /// keeps a real attachment chip or card while excluding message text.
     private func chatAnchors(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         let t0 = nowMonotonic
         let p = cmd.rawParams ?? [:]
         let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
-        let read = pageTextAndLines(bundle)
+        let band = min(max(p["band"]?.doubleValue ?? 160, 40), 400)
+        let fresh = p["fresh"]?.boolValue == true
+        let read = pageRead(bundle, fresh: fresh)
         let nodes = Self.parseRenderedNodes(read.rawLines)
 
         // Icons and app/window roots are chrome, not page content.
         let skippedTypes: Set<String> = ["Icon", "Application", "Window", "StatusBar"]
-        var content: [RenderedNode] = []
+        var controls: [RenderedNode] = []
         var texts: [RenderedNode] = []
         var skipped = 0
+        var screenBottom = 0.0
         for n in nodes {
+            if n.bottom > screenBottom { screenBottom = n.bottom }
             if skippedTypes.contains(n.type) { skipped += 1; continue }
-            content.append(n)
-            if n.type == "StaticText" { texts.append(n) }
+            if Self.textNodeTypes.contains(n.type) { texts.append(n) } else { controls.append(n) }
         }
+        let bandTop = screenBottom - band
+        func inBand(_ n: RenderedNode) -> Bool { n.h > 0 && n.bottom > bandTop }
+        let controlsInBand = controls.filter(inBand)
+        let textsInBand = texts.filter(inBand)
 
-        let groups: [(String, [String])] = [
-            ("send", ["\u{53d1}\u{9001}", "send"]),
-            ("file_card", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"]),
-            ("running", ["\u{8fd0}\u{884c}\u{4e2d}", "\u{6267}\u{884c}\u{4e2d}", "running", "\u{8fdb}\u{5ea6}", "progress"]),
-            ("stop", ["\u{505c}\u{6b62}", "\u{53d6}\u{6d88}", "stop", "cancel"]),
-            ("error", ["\u{5931}\u{8d25}", "\u{9519}\u{8bef}", "error", "failed"]),
-            // An empty chat field shows a mic instead of a send button, so "send:
-            // false" alone reads like a broken page. This says which idle state
-            // the field is in.
-            ("mic", ["\u{9ea6}\u{514b}\u{98ce}", "\u{542c}\u{5199}", "dictation", "microphone"]),
+        // key, words, band-scoped?, pool
+        let groups: [(String, [String], Bool, Bool)] = [
+            ("send", ["\u{53d1}\u{9001}", "send"], true, false),
+            ("mic", ["\u{9ea6}\u{514b}\u{98ce}", "\u{542c}\u{5199}", "dictation", "microphone"], true, false),
+            ("stop", ["\u{505c}\u{6b62}", "\u{53d6}\u{6d88}", "stop", "cancel"], false, false),
+            ("running", ["\u{8fd0}\u{884c}\u{4e2d}", "\u{6267}\u{884c}\u{4e2d}", "running", "\u{8fdb}\u{5ea6}", "progress"], false, false),
+            ("error", ["\u{5931}\u{8d25}", "\u{9519}\u{8bef}", "error", "failed"], false, false),
+            ("file_card", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"], false, false),
+            ("file_card_text", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"], true, true),
         ]
-
-        let wantSample = p["sample"]?.boolValue ?? false
 
         var found: [String: JSONValue] = [:]
         var evidence: [String: JSONValue] = [:]
         var hitNames: [JSONValue] = []
 
-        func record(_ key: String, _ hits: [RenderedNode]) {
+        func record(_ key: String, _ hits: [RenderedNode], _ zone: String) {
             found[key] = .bool(!hits.isEmpty)
             if !hits.isEmpty { hitNames.append(.string(key)) }
             var arr: [JSONValue] = []
@@ -9849,27 +9952,21 @@ class ActionHandler {
                     "label": .string(String(n.label.prefix(60))),
                     "id": .string(String(n.id.prefix(60))),
                     "at": .string(n.at),
+                    "zone": .string(zone),
                 ]))
             }
             evidence[key] = .array(arr)
         }
 
-        for (name, words) in groups {
-            if name == "file_card" {
-                // A card is a control — cell, button, image. A paragraph that
-                // merely mentions a file is a chat message, and is reported
-                // separately instead of being counted as a card.
-                record("file_card", content.filter {
-                    $0.type != "StaticText" && Self.wordHit($0.label + " " + $0.value, words)
-                })
-                record("file_card_text", texts.filter {
-                    Self.wordHit($0.label + " " + $0.value, words)
-                })
-                continue
-            }
-            record(name, content.filter {
-                Self.wordHit($0.label + " " + $0.value + " " + $0.id, words)
-            })
+        for (key, words, banded, wantTexts) in groups {
+            let pool: [RenderedNode] = wantTexts ? (banded ? textsInBand : texts)
+                                                 : (banded ? controlsInBand : controls)
+            record(key,
+                   pool.filter {
+                       $0.label.count <= Self.maxAnchorLabel
+                           && Self.wordHit($0.label + " " + $0.value + " " + $0.id, words)
+                   },
+                   banded ? "input" : "screen")
         }
 
         if let custom = p["keywords"]?.stringValue ?? cmd.text {
@@ -9877,9 +9974,15 @@ class ActionHandler {
                 .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
                 .filter { !$0.isEmpty }
             if !extra.isEmpty {
-                record("custom", content.filter {
-                    Self.wordHit($0.label + " " + $0.value + " " + $0.id, extra)
-                })
+                let controlHits = controls.filter {
+                    $0.label.count <= Self.maxAnchorLabel
+                        && Self.wordHit($0.label + " " + $0.value + " " + $0.id, extra)
+                }
+                let textHits = textsInBand.filter {
+                    $0.label.count <= Self.maxAnchorLabel
+                        && Self.wordHit($0.label + " " + $0.value, extra)
+                }
+                record("custom", controlHits + textHits, "mixed")
             }
         }
 
@@ -9891,13 +9994,18 @@ class ActionHandler {
             "hit": .array(hitNames),
             "any": .bool(any),
             "evidence": .object(evidence),
-            "nodes": .int(content.count),
+            "controls": .int(controls.count),
+            "controls_in_band": .int(controlsInBand.count),
             "nodes_skipped": .int(skipped),
+            "band": .int(Int(band)),
+            "screen_bottom": .int(Int(screenBottom)),
+            "snapshot_ms": .int(Int(read.snapshotMs.rounded())),
+            "cached": .bool(read.cached),
             "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
         ]
         // An all-false answer nobody can check is worse than no answer: when
         // nothing hit, hand back the page lines the judgement was made on.
-        if wantSample || !any {
+        if !any {
             var sample: [JSONValue] = []
             for l in read.rawLines.prefix(60) {
                 sample.append(.string(String(l.trimmingCharacters(in: .whitespaces).prefix(140))))

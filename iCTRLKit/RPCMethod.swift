@@ -456,32 +456,36 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "page_signature",
-            description: "Collapses the foreground hierarchy into a stable hash by blanking every number (frames, addresses, counters) before hashing, then returns the anchors that have an identifier or a label. Two reads of the same screen give the same signature; a state change gives a different one, which is what lets the caller ask 'did anything move' without diffing whole trees.",
+            description: "Collapses the page hierarchy into a stable hash by blanking every number (frames, addresses, counters) before hashing, then returns the anchors that have an identifier or a label. One read is cached for 700ms and shared with page_diff and chat_anchors, so a turn that asks three questions fetches the tree once; snapshot_ms and walk_ms say where the time went.",
             params: [
                 RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
                 RPCParamDef(name: "max_elements", type: "int", required: false, description: "anchors to return, default 30, max 200"),
+                RPCParamDef(name: "max_nodes", type: "int", required: false, description: "hierarchy nodes to read, default 800, 100...2000"),
+                RPCParamDef(name: "fresh", type: "boolean", required: false, description: "skip the 700ms read cache and take a new snapshot"),
             ],
-            returns: "{signature, bundle, lines, chars, anchors[{type,id,label}], total_ms}"
+            returns: "{signature, bundle, lines, chars, nodes, anchors[{type,id,label}], snapshot_ms, walk_ms, cached, total_ms}"
         ),
         RPCMethodDef(
             name: "page_diff",
-            description: "Compares the current screen against a stored baseline and returns only what appeared and what disappeared, with both signatures. mode=set/reset stores the current page as the new baseline; a plain call diffs; commit=true moves the baseline forward after diffing.",
+            description: "Compares the current screen against a stored baseline and returns only what appeared and what disappeared, with both signatures. mode=set/reset stores the current page as the new baseline; a plain call diffs; commit=true moves the baseline forward after diffing. Reuses this turn's read when nothing acted on the screen since (any action drops it), so signature + diff + anchors cost one tree walk; pass fresh=true to force a new read.",
             params: [
                 RPCParamDef(name: "mode", type: "string", required: false, description: "diff (default) | set | reset"),
                 RPCParamDef(name: "commit", type: "boolean", required: false, description: "store the current page as baseline after diffing"),
                 RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
+                RPCParamDef(name: "fresh", type: "boolean", required: false, description: "force a new snapshot instead of reusing this turn's read"),
             ],
-            returns: "{changed, added_count, removed_count, added[], removed[], signature_before, signature_after, committed}"
+            returns: "{changed, added_count, removed_count, added[], removed[], signature_before, signature_after, committed, snapshot_ms, nodes, cached}"
         ),
         RPCMethodDef(
             name: "chat_anchors",
-            description: "Answers the per-turn chat questions from a single read: send button, file card, something running, stop control, error, idle mic. Answers are per element instead of raw page text: icons and app/window roots are skipped, so a home screen icon can never be a file card; Latin words only match as whole words, so file does not fire inside profile; file_card needs a real control while file_card_text reports a message that merely mentions a file. Each answer carries the lines it came from, and an all-false answer carries the page lines it was based on.",
+            description: "Answers the per-turn chat questions from a single read, scoped by zone: send button, mic, stop, running, error, file card. Anchors that belong to the input row are read from the bottom band of the screen (band, default 160pt) and from controls only, so conversation text can never be the evidence; file_card is screen-wide but still controls-only, and file_card_text reports text that merely mentions a file. A label longer than 40 characters is never evidence, because a chat bubble carries its whole message as one label and our own conversation names these very words. Each answer carries the elements it came from, and an all-false answer carries the page lines it was based on.",
             params: [
                 RPCParamDef(name: "keywords", type: "string", required: false, description: "extra words to look for, separated by |"),
                 RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
-                RPCParamDef(name: "sample", type: "boolean", required: false, description: "include the first 60 page lines, to check a surprising answer"),
+                RPCParamDef(name: "band", type: "double", required: false, description: "height in points of the bottom input zone, default 160, 40...400"),
+                RPCParamDef(name: "fresh", type: "boolean", required: false, description: "skip the 700ms read cache and take a new snapshot"),
             ],
-            returns: "{bundle, signature, anchors{send,file_card,file_card_text,running,stop,error,mic,custom?}, hit[], any, evidence{key:[{type,label,id,at}]}, nodes, nodes_skipped, total_ms, sample?}"
+            returns: "{bundle, signature, anchors{send,mic,stop,running,error,file_card,file_card_text,custom?}, hit[], any, evidence{key:[{type,label,id,at,zone}]}, controls, controls_in_band, nodes_skipped, band, screen_bottom, snapshot_ms, cached, total_ms, sample?}"
         ),
     ]
 
