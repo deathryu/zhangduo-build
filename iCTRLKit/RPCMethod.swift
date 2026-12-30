@@ -478,7 +478,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "chat_anchors",
-            description: "Answers the per-turn chat questions from a single read, scoped by zone: send button, mic, stop, running, error, file card. Anchors that belong to the input row are read from controls only, inside a band located by the lowest text field on screen (which follows the row when the keyboard lifts it to mid-screen) and padded 52pt above it, so conversation text can never be the evidence; band is only the fallback height when no text field is visible; file_card is screen-wide but still controls-only, and file_card_text reports text that merely mentions a file. A label longer than 40 characters is never evidence, because a chat bubble carries its whole message as one label and our own conversation names these very words. Each answer carries the elements it came from, and an all-false answer carries the page lines it was based on.",
+            description: "Answers the per-turn chat questions from a single read, scoped by zone: send button, mic, stop, running, error, file card. Anchors that belong to the input row are read from controls only, inside a band located by the lowest text field on screen (which follows the row when the keyboard lifts it to mid-screen) and padded 52pt above it, so conversation text can never be the evidence; band is only the fallback height when no text field is visible; file_card is screen-wide but still controls-only, and file_card_text reports text that merely mentions a file. A label longer than 40 characters is never evidence, because a chat bubble carries its whole message as one label and our own conversation names these very words. Each answer carries the elements it came from, and an all-false answer carries the page lines it was based on. The input row's rightmost control is judged by its label and decides send/mic/stop/running as one mutually exclusive set, because the send button keeps the id marvis_chat_send while it reads 中止 during a run — send is never decided by an id. An element with no label, no value and no id is never evidence.",
             params: [
                 RPCParamDef(name: "keywords", type: "string", required: false, description: "extra words to look for, separated by |"),
                 RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
@@ -486,6 +486,28 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "fresh", type: "boolean", required: false, description: "skip the 700ms read cache and take a new snapshot"),
             ],
             returns: "{bundle, signature, anchors{send,mic,stop,running,error,file_card,file_card_text,custom?}, hit[], any, evidence{key:[{type,label,id,at,zone}]}, controls, controls_in_band, nodes_skipped, band, screen_h, band_top, band_bottom, band_anchor, input_row[{type,label,id,at,size}], snapshot_ms, cached, total_ms, sample?}"
+        ),
+        RPCMethodDef(
+            name: "chat_messages",
+            description: "The transcript as a caller reads it, not as the hierarchy stores it: the newest text bubbles only, top to bottom, each with a side (left/right) so two speakers stay distinguishable, cut off just above the input row so placeholders and keyboard chrome never appear. Shares this turn's read with page_signature/page_diff/chat_anchors, so asking all of them costs one tree walk. Aliases: chat_transcript.",
+            params: [
+                RPCParamDef(name: "last", type: "int", required: false, description: "how many newest bubbles to return, default 12, 1...60"),
+                RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
+                RPCParamDef(name: "fresh", type: "boolean", required: false, description: "skip the read cache and take a new snapshot"),
+            ],
+            returns: "{bundle, signature, messages[{text, side, type, at, chars}], count, scanned, screen_h, cutoff_y, snapshot_ms, cached, total_ms}"
+        ),
+        RPCMethodDef(
+            name: "wait_change",
+            description: "Blocks on the device until the screen changes, instead of leaving the caller to poll page_signature: the polling loop runs here at interval_ms, so one call replaces N network round trips and the interval can be shorter than a round trip would allow. Returns as soon as the signature differs from the baseline, or when until_text appears — the latter is needed for text a signature cannot see, because every number is blanked to # before hashing. timed_out:true means neither happened. Aliases: wait_for_change.",
+            params: [
+                RPCParamDef(name: "timeout_ms", type: "double", required: false, description: "how long to wait, default 5000, 200...25000"),
+                RPCParamDef(name: "interval_ms", type: "double", required: false, description: "gap between reads, default 250, 100...2000"),
+                RPCParamDef(name: "signature", type: "string", required: false, description: "baseline to compare against; omitted, one is taken first"),
+                RPCParamDef(name: "until_text", type: "string", required: false, description: "also return when this text appears on the page"),
+                RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
+            ],
+            returns: "{changed, signature_before, signature, bundle, polls, timed_out, matched_text, interval_ms, timeout_ms, total_ms, until_text?, matched_line?, note?}"
         ),
     ]
 

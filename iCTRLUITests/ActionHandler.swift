@@ -1622,7 +1622,7 @@ class ActionHandler {
 
     /// Reads that may share one tree walk within a single turn.
     private static let cacheSafeMethods: Set<String> = [
-        "page_signature", "page_diff", "chat_anchors",
+        "page_signature", "page_diff", "chat_anchors", "chat_messages", "chat_transcript",
     ]
 
     private func dispatchInner(method: String, cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
@@ -1767,6 +1767,10 @@ class ActionHandler {
             return pageDiff(cmd)
         case "chat_anchors":
             return chatAnchors(cmd)
+        case "chat_messages", "chat_transcript":
+            return chatMessages(cmd)
+        case "wait_change", "wait_for_change":
+            return waitChange(cmd)
         default:
             return (nil, Self.unknownMethodError(method))
         }
@@ -1787,6 +1791,7 @@ class ActionHandler {
         "status", "runner_status", "flow.run", "flow_run",
         "gesture", "cleanup", "doctor", "app_cache",
         "page_signature", "page_diff", "chat_anchors",
+        "chat_messages", "chat_transcript", "wait_change", "wait_for_change",
     ]
 
     /// Unknown method → name the closest matches and point at /schema, so a caller
@@ -9666,13 +9671,32 @@ class ActionHandler {
     }
 
     /// Every number blanked out, so two reads of the same screen compare equal.
+    ///
+    /// Hand-written instead of NSRegularExpression: the tree text of a long chat
+    /// page is 60-80KB, and the regex engine rebuilt a full match array over all of
+    /// it on every read. This walks the string once and emits the same "#" per run
+    /// of digits.
     private func blankedNumbers(_ raw: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: "[0-9]+(\\.[0-9]+)?", options: []) else {
-            return raw
+        var out = String()
+        out.reserveCapacity(raw.count)
+        var inNumber = false
+        var prevWasDigit = false
+        for ch in raw {
+            if ch.isNumber {
+                if !inNumber { out.append("#") }
+                inNumber = true
+                prevWasDigit = true
+                continue
+            }
+            if ch == "." && inNumber && prevWasDigit {
+                prevWasDigit = false
+                continue
+            }
+            inNumber = false
+            prevWasDigit = false
+            out.append(ch)
         }
-        return re.stringByReplacingMatches(in: raw, options: [],
-                                           range: NSRange(raw.startIndex..<raw.endIndex, in: raw),
-                                           withTemplate: "#")
+        return out
     }
 
     private func pageHash(_ s: String) -> String {
@@ -9901,6 +9925,135 @@ class ActionHandler {
         return false
     }
 
+    /// Waits on the device until the screen changes.
+    ///
+    /// The caller's alternative is polling page_signature over the network: every
+    /// poll pays a full JSON-RPC round trip and a token cost for an answer that is
+    /// almost always "nothing yet", and the poll interval can never be shorter than
+    /// that round trip. Looping here turns a turn of N polls into one call, with
+    /// the interval measured on the device.
+    private func waitChange(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = nowMonotonic
+        let p = cmd.rawParams ?? [:]
+        let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
+        let timeoutMs = min(max(p["timeout_ms"]?.doubleValue ?? 5000, 200), 25000)
+        let intervalMs = min(max(p["interval_ms"]?.doubleValue ?? 250, 100), 2000)
+        let untilText = (p["until_text"]?.stringValue ?? cmd.text ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var before = p["signature"]?.stringValue ?? ""
+        if before.isEmpty { before = pageHash(pageRead(bundle, fresh: true).text) }
+        var current = before
+        var polls = 0
+        var matchedText = false
+        var matchedLine = ""
+        let deadline = t0 + timeoutMs / 1000.0
+
+        while nowMonotonic < deadline {
+            usleep(useconds_t(intervalMs * 1000))
+            polls += 1
+            let read = pageRead(bundle, fresh: true)
+            current = pageHash(read.text)
+            if current != before { break }
+            if !untilText.isEmpty,
+               let hit = read.rawLines.first(where: {
+                   $0.localizedCaseInsensitiveContains(untilText)
+               }) {
+                // The signature blanks every number, so "3 files queued" and
+                // "5 files queued" hash the same. until_text is the escape hatch
+                // for text a caller needs to see change.
+                matchedText = true
+                matchedLine = String(hit.trimmingCharacters(in: .whitespaces).prefix(140))
+                break
+            }
+        }
+
+        let changed = current != before
+        var out: [String: JSONValue] = [
+            "changed": .bool(changed),
+            "signature_before": .string(before),
+            "signature": .string(current),
+            "bundle": .string(bundle),
+            "polls": .int(polls),
+            "timed_out": .bool(!changed && !matchedText),
+            "matched_text": .bool(matchedText),
+            "interval_ms": .int(Int(intervalMs)),
+            "timeout_ms": .int(Int(timeoutMs)),
+            "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+        ]
+        if !untilText.isEmpty { out["until_text"] = .string(untilText) }
+        if matchedText { out["matched_line"] = .string(matchedLine) }
+        if !changed && !matchedText {
+            out["note"] = .string("Nothing changed inside timeout_ms. Raise timeout_ms for slow work, "
+                                  + "or pass until_text to watch a number the signature blanks out.")
+        }
+        return (out, nil)
+    }
+
+    /// The transcript, reduced to what a caller actually reads.
+    ///
+    /// page_signature hands back hundreds of hierarchy lines, so a caller asking
+    /// "what did the other side just say" has to parse frames and control types to
+    /// dig the last few bubbles out. This returns the newest bubbles only, top to
+    /// bottom, each with a side so the two speakers stay distinguishable without
+    /// the caller having to know the layout.
+    private func chatMessages(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = nowMonotonic
+        let p = cmd.rawParams ?? [:]
+        let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
+        let wantRaw = p["last"]?.intValue ?? cmd.maxElements ?? 12
+        let want = min(max(wantRaw, 1), 60)
+        let fresh = p["fresh"]?.boolValue == true
+        let read = pageRead(bundle, fresh: fresh)
+        let nodes = Self.parseRenderedNodes(read.rawLines)
+        let screen = pointSize
+        let screenH = Double(screen.height) > 0 ? Double(screen.height) : 812
+        let screenW = Double(screen.width) > 0 ? Double(screen.width) : 390
+
+        // The input row sits directly above the keyboard and carries a placeholder
+        // styled like the transcript; anything at or below the highest entry field
+        // is chrome, not a message, so the bubbles stop just above it.
+        let entryTop = nodes
+            .filter { Self.textEntryTypes.contains($0.type) && $0.y < screenH }
+            .map { $0.y }.min() ?? screenH
+        let cutoff = min(screenH, entryTop - 6)
+
+        var bubbles: [(node: RenderedNode, text: String)] = []
+        for n in nodes {
+            guard Self.textNodeTypes.contains(n.type) else { continue }
+            let raw = n.label.isEmpty ? n.value : n.label
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            guard n.h > 0, n.y < cutoff, n.bottom > 1, n.x < screenW else { continue }
+            bubbles.append((n, text))
+        }
+        bubbles.sort { $0.node.y < $1.node.y }
+
+        var rows: [JSONValue] = []
+        for (n, text) in bubbles.suffix(want) {
+            rows.append(.object([
+                "text": .string(text),
+                "side": .string(n.x > screenW * 0.45 ? "right" : "left"),
+                "type": .string(n.type),
+                "at": .string(n.at),
+                "chars": .int(text.count),
+            ]))
+        }
+        let out: [String: JSONValue] = [
+            "bundle": .string(bundle),
+            "signature": .string(pageHash(read.text)),
+            "messages": .array(rows),
+            "count": .int(rows.count),
+            "scanned": .int(bubbles.count),
+            "screen_h": .int(Int(screenH)),
+            "cutoff_y": .int(Int(cutoff)),
+            "snapshot_ms": .int(Int(read.snapshotMs.rounded())),
+            "cached": .bool(read.cached),
+            "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+        ]
+        return (out, nil)
+    }
+
     /// One read answers the per-turn chat questions, with evidence, scoped by zone.
     ///
     /// Searching every element made the transcript answer the questions: a message
@@ -9937,8 +10090,13 @@ class ActionHandler {
         var controls: [RenderedNode] = []
         var texts: [RenderedNode] = []
         var skipped = 0
+        var blank = 0
         for n in nodes {
             if skippedTypes.contains(n.type) { skipped += 1; continue }
+            // No label, no value, no id: nothing anyone can read, and nothing that
+            // can be named as evidence. A chat page keeps two empty TextViews at
+            // y 0 and y 599, and those were what set file_card_text.
+            if n.label.isEmpty && n.value.isEmpty && n.id.isEmpty { blank += 1; continue }
             if Self.textNodeTypes.contains(n.type) { texts.append(n) } else { controls.append(n) }
         }
 
@@ -9967,15 +10125,23 @@ class ActionHandler {
         let controlsInBand = controls.filter(inBand)
         let textsInBand = texts.filter(inBand)
 
-        // key, words, band-scoped?, pool
-        let groups: [(String, [String], Bool, Bool)] = [
-            ("send", ["\u{53d1}\u{9001}", "send"], true, false),
-            ("mic", ["\u{9ea6}\u{514b}\u{98ce}", "\u{542c}\u{5199}", "dictation", "microphone"], true, false),
-            ("stop", ["\u{505c}\u{6b62}", "\u{53d6}\u{6d88}", "stop", "cancel"], false, false),
-            ("running", ["\u{8fd0}\u{884c}\u{4e2d}", "\u{6267}\u{884c}\u{4e2d}", "running", "\u{8fdb}\u{5ea6}", "progress"], false, false),
-            ("error", ["\u{5931}\u{8d25}", "\u{9519}\u{8bef}", "error", "failed"], false, false),
-            ("file_card", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"], false, false),
-            ("file_card_text", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"], true, true),
+        // key, words, band-scoped?, pool, may the id count as evidence?
+        //
+        // The id matters for most anchors (a control can be labelled 语音输入 and
+        // still be identified as ic_marvis_chat_voice_normal), but never for send:
+        // the send button keeps the id marvis_chat_send while a turn runs and only
+        // its label changes to 中止, so letting the id speak made send true on every
+        // running screen. 中止 and 语音输入 are in the word lists now for the same
+        // reason — they are the labels the real app uses.
+        let groups: [(String, [String], Bool, Bool, Bool)] = [
+            ("send", ["\u{53d1}\u{9001}", "send"], true, false, false),
+            ("mic", ["\u{8bed}\u{97f3}\u{8f93}\u{5165}", "\u{9ea6}\u{514b}\u{98ce}", "\u{542c}\u{5199}",
+                     "dictation", "microphone", "voice"], true, false, true),
+            ("stop", ["\u{4e2d}\u{6b62}", "\u{505c}\u{6b62}", "\u{53d6}\u{6d88}", "stop", "cancel"], false, false, true),
+            ("running", ["\u{8fd0}\u{884c}\u{4e2d}", "\u{6267}\u{884c}\u{4e2d}", "running", "\u{8fdb}\u{5ea6}", "progress"], false, false, true),
+            ("error", ["\u{5931}\u{8d25}", "\u{9519}\u{8bef}", "error", "failed"], false, false, true),
+            ("file_card", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"], false, false, true),
+            ("file_card_text", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"], true, true, true),
         ]
 
         var found: [String: JSONValue] = [:]
@@ -9998,14 +10164,15 @@ class ActionHandler {
             evidence[key] = .array(arr)
         }
 
-        for (key, words, banded, wantTexts) in groups {
+        for (key, words, banded, wantTexts, idAllowed) in groups {
             let pool: [RenderedNode] = wantTexts ? (banded ? textsInBand : texts)
                                                  : (banded ? controlsInBand : controls)
             let visible = pool.filter(onScreen)
             record(key,
                    visible.filter {
-                       $0.label.count <= Self.maxAnchorLabel
-                           && Self.wordHit($0.label + " " + $0.value + " " + $0.id, words)
+                       let hay = idAllowed ? ($0.label + " " + $0.value + " " + $0.id)
+                                           : ($0.label + " " + $0.value)
+                       return $0.label.count <= Self.maxAnchorLabel && Self.wordHit(hay, words)
                    },
                    banded ? "input" : "screen")
         }
@@ -10024,6 +10191,39 @@ class ActionHandler {
                         && Self.wordHit($0.label + " " + $0.value, extra)
                 }
                 record("custom", controlHits + textHits, "mixed")
+            }
+        }
+
+        // The input row ends in one primary control whose face changes with state:
+        // an Image labelled 语音输入 when idle, a Button labelled 发送 when there is
+        // text, and the same marvis_chat_send Button labelled 中止 while a turn runs.
+        // Those three are mutually exclusive, so when that control names its face it
+        // decides send/mic/stop/running outright and the word pools above stay as the
+        // fallback for layouts that do not put an obvious button on the right.
+        if let primary = controlsInBand.max(by: { $0.x < $1.x }),
+           primary.x >= screenW * 0.6,
+           primary.w > 0, primary.h > 0 {
+            let face = primary.label.trimmingCharacters(in: .whitespaces)
+            let lowerFace = face.lowercased()
+            let lowerId = primary.id.lowercased()
+            var verdict: [String: Bool]?
+            if face.contains("\u{4e2d}\u{6b62}") || face.contains("\u{505c}\u{6b62}")
+                || Self.wordHit(lowerFace, ["stop", "cancel"]) {
+                verdict = ["send": false, "mic": false, "stop": true, "running": true]
+            } else if face.contains("\u{53d1}\u{9001}") || Self.wordHit(lowerFace, ["send"]) {
+                verdict = ["send": true, "mic": false, "stop": false, "running": false]
+            } else if face.contains("\u{8bed}\u{97f3}\u{8f93}\u{5165}")
+                || face.contains("\u{9ea6}\u{514b}\u{98ce}") || lowerId.contains("voice") {
+                verdict = ["send": false, "mic": true, "stop": false, "running": false]
+            }
+            if let v = verdict {
+                for (key, value) in v { found[key] = .bool(value) }
+                var ordered: [JSONValue] = []
+                for (key, _, _, _, _) in groups where found[key]?.boolValue == true {
+                    ordered.append(.string(key))
+                }
+                if found["custom"]?.boolValue == true { ordered.append(.string("custom")) }
+                hitNames = ordered
             }
         }
 
@@ -10051,6 +10251,7 @@ class ActionHandler {
             "controls": .int(controls.count),
             "controls_in_band": .int(controlsInBand.count),
             "nodes_skipped": .int(skipped),
+            "nodes_blank": .int(blank),
             "band": .int(Int(band)),
             "screen_h": .int(Int(screenH)),
             "band_top": .int(Int(bandTop)),

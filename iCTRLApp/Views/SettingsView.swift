@@ -118,7 +118,7 @@ struct SettingsView: View {
             if launchFailed {
                 Section {
                     Label {
-                        Text("Couldn't open the runner. Install zhangduoUITests-Runner with SideStore (or your own signing), then try again.")
+                        Text("打不开 Runner。请先在 BariStore（或 SideStore）里安装并打开 zhangduoUITests-Runner，然后重试。")
                             .font(.footnote)
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill")
