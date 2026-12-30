@@ -1694,6 +1694,14 @@ class ActionHandler {
             return setIdleTimer(cmd)
         case "pasteboard_get":
             return pasteboardGet()
+        case "config.get", "config_get":
+            return configGet()
+        case "config.set", "config_set":
+            return configSet(cmd)
+        case "status", "runner_status":
+            return runnerStatus()
+        case "flow.run", "flow_run":
+            return flowRun(cmd)
         default:
             return (nil, Self.unknownMethodError(method))
         }
@@ -1710,6 +1718,8 @@ class ActionHandler {
         "search_apps", "snapshot_bench", "swipe", "tap", "tap_element",
         "screen_text", "ocr", "terminate_app", "type", "ui_tree", "unlock", "view_tree", "wait",
         "set_brightness", "get_brightness", "set_idle_timer", "pasteboard_get",
+        "config.get", "config_get", "config.set", "config_set",
+        "status", "runner_status", "flow.run", "flow_run",
     ]
 
     /// Unknown method → name the closest matches and point at /schema, so a caller
@@ -3207,10 +3217,19 @@ class ActionHandler {
                                       message: "brightness must be within 0...1 (got \(want))",
                                       data: nil))
         }
+        // A guarded write never drops under the floor: the caller may ask for a
+        // dim value, but the floor is the level agreed to stay usable.
+        var target = want
+        var clamped = false
+        if Self.cfgBool("brightness_guard") == true,
+           let floorValue = Self.cfgDouble("brightness_min"), floorValue > 0, target < floorValue {
+            target = floorValue
+            clamped = true
+        }
         let (before, after) = onMain { () -> (Double, Double) in
             let screen = UIScreen.main
             let was = Double(screen.brightness)
-            screen.brightness = CGFloat(want)
+            screen.brightness = CGFloat(target)
             return (was, Double(screen.brightness))
         }
         // The panel ramps over a few frames; give it a beat before reporting.
@@ -3219,8 +3238,10 @@ class ActionHandler {
         return ([
             "brightness": .double((settled * 1000).rounded() / 1000),
             "requested": .double(want),
+            "target": .double((target * 1000).rounded() / 1000),
+            "clamped_to_floor": .bool(clamped),
             "previous": .double((before * 1000).rounded() / 1000),
-            "read_back_matches_request": .bool(abs(settled - want) <= 0.02),
+            "read_back_matches_request": .bool(abs(settled - target) <= 0.02),
             "note": .string(before == after
                             ? "Value written; read-back equals the previous value, which is what iOS does at the panel floor."
                             : "System-wide backlight change; it holds while another app is in front."),
@@ -3274,6 +3295,249 @@ class ActionHandler {
         ]
         if text == nil {
             out["note"] = .string("No plain-text string on the general pasteboard.")
+        }
+        return (out, nil)
+    }
+
+    // MARK: - Runner-side config / status / flow (zhangduo addition)
+    //
+    // These sit on the runner, not the host: this is the port still answering
+    // after the console goes away. Anything that needs the host DDI mount,
+    // overlay or pairing stays on 8201 and is reported as host-side instead of
+    // being guessed.
+
+    private struct ConfigSpec {
+        let kind: String
+        let min: Double?
+        let max: Double?
+        let fallback: JSONValue
+    }
+
+    private static let configSpec: [String: ConfigSpec] = [
+        "brightness_min": ConfigSpec(kind: "double", min: 0, max: 1, fallback: .double(0)),
+        "brightness_guard": ConfigSpec(kind: "bool", min: nil, max: nil, fallback: .bool(false)),
+        "read_settle_ms": ConfigSpec(kind: "int", min: 0, max: 5000, fallback: .int(0)),
+        "action_timeout_ms": ConfigSpec(kind: "int", min: 200, max: 30000, fallback: .int(3000)),
+        "home_confirm_retry": ConfigSpec(kind: "int", min: 0, max: 5, fallback: .int(1)),
+        "home_confirm_delay_ms": ConfigSpec(kind: "int", min: 50, max: 2000, fallback: .int(250)),
+        "ocr_fallback": ConfigSpec(kind: "bool", min: nil, max: nil, fallback: .bool(true)),
+    ]
+
+    private static let configKeyPrefix = "zhangduo.cfg."
+
+    private static func configValue(_ key: String) -> JSONValue? {
+        guard let spec = configSpec[key] else { return nil }
+        let d = UserDefaults.standard
+        guard d.object(forKey: configKeyPrefix + key) != nil else { return spec.fallback }
+        switch spec.kind {
+        case "bool": return .bool(d.bool(forKey: configKeyPrefix + key))
+        case "int": return .int(d.integer(forKey: configKeyPrefix + key))
+        default: return .double(d.double(forKey: configKeyPrefix + key))
+        }
+    }
+
+    private static func cfgDouble(_ key: String) -> Double? { configValue(key)?.doubleValue }
+    private static func cfgBool(_ key: String) -> Bool? { configValue(key)?.boolValue }
+    private static func cfgInt(_ key: String) -> Int? { configValue(key)?.intValue }
+
+    private static func badRequest(_ msg: String) -> JSONRPCError {
+        JSONRPCError(code: -32602, message: msg, data: nil)
+    }
+
+    private func configSnapshot() -> [String: JSONValue] {
+        var out: [String: JSONValue] = [:]
+        for key in Self.configSpec.keys.sorted() {
+            if let v = Self.configValue(key) { out[key] = v }
+        }
+        return out
+    }
+
+    private func configGet() -> ([String: JSONValue]?, JSONRPCError?) {
+        var out = configSnapshot()
+        var explicit: [JSONValue] = []
+        let d = UserDefaults.standard
+        for key in Self.configSpec.keys.sorted() where d.object(forKey: Self.configKeyPrefix + key) != nil {
+            explicit.append(.string(key))
+        }
+        out["explicitly_set"] = .array(explicit)
+        out["note"] = .string("Unlisted keys are the built-in fallback; stored values survive the next DDI mount.")
+        return (out, nil)
+    }
+
+    private func configSet(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let known = Self.configSpec.keys.sorted().joined(separator: ", ")
+        var pairs: [(String, JSONValue)] = []
+
+        if let key = cmd.rawParams?["key"]?.stringValue {
+            guard let value = cmd.rawParams?["value"] else {
+                return (nil, Self.badRequest("config.set needs a value next to key. Known: " + known))
+            }
+            pairs.append((key, value))
+        } else if cmd.rawParams?["reset"]?.boolValue == true {
+            for key in Self.configSpec.keys {
+                UserDefaults.standard.removeObject(forKey: Self.configKeyPrefix + key)
+            }
+            return (["reset": .bool(true), "config": .object(configSnapshot())], nil)
+        } else {
+            if let params = cmd.rawParams {
+                for (k, v) in params { pairs.append((k, v)) }
+            }
+            if pairs.isEmpty {
+                return (nil, Self.badRequest("config.set needs key plus value or a map of keys. Known: " + known))
+            }
+        }
+
+        var applied: [String: JSONValue] = [:]
+        var rejected: [JSONValue] = []
+        for (key, value) in pairs {
+            guard let spec = Self.configSpec[key] else {
+                rejected.append(.object(["key": .string(key), "why": .string("unknown key")]))
+                continue
+            }
+            var stored = value
+            var why: String?
+            switch spec.kind {
+            case "bool":
+                if value.boolValue == nil { why = "expected true/false" }
+            case "int":
+                if let iv = value.intValue {
+                    if let lo = spec.min, Double(iv) < lo { why = "below lower bound" }
+                    if let hi = spec.max, Double(iv) > hi { why = "above upper bound" }
+                    if why == nil { stored = .int(iv) }
+                } else {
+                    why = "expected an integer"
+                }
+            default:
+                if let dv = value.doubleValue {
+                    if let lo = spec.min, dv < lo { why = "below lower bound" }
+                    if let hi = spec.max, dv > hi { why = "above upper bound" }
+                    if why == nil { stored = .double(dv) }
+                } else {
+                    why = "expected a number"
+                }
+            }
+            if let reason = why {
+                rejected.append(.object(["key": .string(key), "why": .string(reason)]))
+                continue
+            }
+            let d = UserDefaults.standard
+            switch stored {
+            case .bool(let b): d.set(b, forKey: Self.configKeyPrefix + key)
+            case .int(let i): d.set(i, forKey: Self.configKeyPrefix + key)
+            case .double(let x): d.set(x, forKey: Self.configKeyPrefix + key)
+            default: d.set(stored.toAny(), forKey: Self.configKeyPrefix + key)
+            }
+            applied[key] = stored
+        }
+
+        var out: [String: JSONValue] = [
+            "applied": .object(applied),
+            "config": .object(configSnapshot()),
+        ]
+        if !rejected.isEmpty { out["rejected"] = .array(rejected) }
+        return (out, nil)
+    }
+
+    private func runnerStatus() -> ([String: JSONValue]?, JSONRPCError?) {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        let bg = onMain { UIApplication.shared.backgroundTimeRemaining }
+        let lum = onMain { Double(UIScreen.main.brightness) }
+        let idle = onMain { UIApplication.shared.isIdleTimerDisabled }
+        let fg = resolveForegroundBundleId() ?? "unknown"
+        let out: [String: JSONValue] = [
+            "version": .string(version + " (" + build + ")"),
+            "pid": .int(Int(ProcessInfo.processInfo.processIdentifier)),
+            "uptime_s": .int(Int(ProcessInfo.processInfo.systemUptime)),
+            "background_remaining_s": .double(bg.isFinite ? (bg * 10).rounded() / 10 : -1),
+            "brightness": .double((lum * 1000).rounded() / 1000),
+            "is_idle_timer_disabled": .bool(idle),
+            "foreground_bundle": .string(fg),
+            "pairing": .string("host-side"),
+            "ddi": .string("host-side"),
+            "config": .object(configSnapshot()),
+            "note": .string("Pairing and DDI belong to the host app on 8201. background_remaining_s is -1 when unbounded and reaches 0 once iOS suspends this process, after which this port stops answering until the host app is opened again."),
+        ]
+        return (out, nil)
+    }
+
+    private func flowRun(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        var steps: [(String, [String: JSONValue]?)] = []
+
+        if let raw = cmd.rawParams?["steps"] {
+            switch raw {
+            case .string(let text):
+                for part in text.split(separator: ",") {
+                    let name = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !name.isEmpty { steps.append((name, nil)) }
+                }
+            case .array(let items):
+                for item in items {
+                    switch item {
+                    case .string(let name):
+                        steps.append((name, nil))
+                    case .object(let obj):
+                        let maybe = obj["method"]?.stringValue ?? obj["action"]?.stringValue
+                        guard let name = maybe, !name.isEmpty else {
+                            return (nil, Self.badRequest("each step object needs a non-empty method"))
+                        }
+                        let own = obj["params"]?.objectValue
+                            ?? obj.filter { $0.key != "method" && $0.key != "action" && $0.key != "params" }
+                        steps.append((name, own.isEmpty ? nil : own))
+                    default:
+                        return (nil, Self.badRequest("steps must hold method strings or method plus params objects"))
+                    }
+                }
+            default:
+                return (nil, Self.badRequest("steps must be an array or a comma separated string"))
+            }
+        }
+
+        if steps.isEmpty {
+            steps = [("home", nil), ("page_source", ["max_depth": .int(6), "max_elements": .int(400)])]
+        }
+
+        let budgetMs = Self.cfgInt("action_timeout_ms") ?? 3000
+        let budget = Double(budgetMs) / 1000
+        let stopOnError = cmd.rawParams?["stop_on_error"]?.boolValue ?? true
+        let includeResults = cmd.rawParams?["include_results"]?.boolValue ?? false
+
+        var rows: [JSONValue] = []
+        var failedAt: String?
+        let flowStart = nowMonotonic
+
+        for (name, params) in steps {
+            let stepStart = nowMonotonic
+            let (stepOut, stepErr) = dispatch(method: name, params: params)
+            let elapsed = nowMonotonic - stepStart
+            var row: [String: JSONValue] = [
+                "method": .string(name),
+                "ms": .int(Int((elapsed * 1000).rounded())),
+                "ok": .bool(stepErr == nil),
+            ]
+            if elapsed > budget { row["over_budget"] = .bool(true) }
+            if let err = stepErr {
+                row["error"] = .string(err.message)
+                failedAt = name
+            } else if includeResults, let payload = stepOut {
+                row["result"] = .object(payload)
+            }
+            rows.append(.object(row))
+            if stepErr != nil && stopOnError { break }
+        }
+
+        var out: [String: JSONValue] = [
+            "steps": .int(steps.count),
+            "ran": .int(rows.count),
+            "all_ok": .bool(failedAt == nil && rows.count == steps.count),
+            "total_ms": .int(Int(((nowMonotonic - flowStart) * 1000).rounded())),
+            "budget_ms": .int(budgetMs),
+            "results": .array(rows),
+        ]
+        if let stop = failedAt { out["failed_at"] = .string(stop) }
+        if !includeResults {
+            out["note"] = .string("include_results=true returns each step payload; without steps the pair home plus page_source runs.")
         }
         return (out, nil)
     }

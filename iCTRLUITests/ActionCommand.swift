@@ -58,6 +58,10 @@ struct ActionCommand {
     // host-side device controls (zhangduo additions: brightness / idle timer)
     var brightness: Double?
     var idleDisabled: Bool?
+    // Untouched params, for methods that interpret their own schema
+    // (config.get / config.set / flow.run). Everything else uses the typed
+    // fields above so a typo surfaces as a typed nil instead of a silent miss.
+    var rawParams: [String: JSONValue]?
 
     init(method: String, params: [String: JSONValue]?) {
         self.name = method
@@ -114,5 +118,6 @@ struct ActionCommand {
         self.filterLabel = filter?["label"]?.stringValue ?? params?["filter_label"]?.stringValue
         self.filterText = filter?["text"]?.stringValue ?? params?["filter_text"]?.stringValue
         self.includeOverlays = params?["include_overlays"]?.boolValue
+        self.rawParams = params
     }
 }
