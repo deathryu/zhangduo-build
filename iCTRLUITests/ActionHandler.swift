@@ -9527,9 +9527,31 @@ class ActionHandler {
     /// One read of the hierarchy, with every number blanked out. Frames, addresses and
     /// counters change on every read, so stripping them is what makes two reads of the
     /// same screen comparable at all.
-    private func pageText(_ bundleId: String) -> String {
+    /// Fast page text source: a single snapshot() plus a bounded local walk.
+    /// `debugDescription` re-queries and serializes the whole tree and blocked
+    /// for ~26s on real pages, so it is kept only as a last-resort fallback.
+    private func pageLines(_ bundleId: String, maxDepth: Int = 40, maxElements: Int = 800) -> [String] {
         let app = XCUIApplication(bundleIdentifier: bundleId)
-        let raw = app.debugDescription
+        guard let root = try? app.snapshot() else { return [] }
+        var lines: [String] = []
+        var localCount = 0
+        var globalCount = 0
+        var truncated = false
+        var seenFrames = Set<String>()
+        _ = renderSnapshotInto(root, depth: 0, maxDepth: maxDepth, maxElements: maxElements,
+                               filter: SnapshotFilter(type: nil, label: nil, text: nil),
+                               cullToViewport: false, viewportRect: .null,
+                               lines: &lines, localCount: &localCount,
+                               globalCount: &globalCount, truncated: &truncated,
+                               seenFrames: &seenFrames)
+        return lines
+    }
+
+    private func pageText(_ bundleId: String) -> String {
+        var raw = pageLines(bundleId).joined(separator: "\n")
+        if raw.isEmpty {
+            raw = XCUIApplication(bundleIdentifier: bundleId).debugDescription
+        }
         guard let re = try? NSRegularExpression(pattern: "[0-9]+(\\.[0-9]+)?", options: []) else {
             return raw
         }
@@ -9561,7 +9583,7 @@ class ActionHandler {
             guard t.contains("identifier:") || t.contains("label:") else { continue }
             var ident = ""
             var label = ""
-            if let r = t.range(of: "identifier: '") {
+            if let r = t.range(of: "identifier: '") ?? t.range(of: "id: '") {
                 let rest = t[r.upperBound...]
                 if let end = rest.firstIndex(of: "'") { ident = String(rest[..<end]) }
             }
