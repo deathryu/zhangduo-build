@@ -185,6 +185,8 @@ class ActionHandler {
     private static var lastFront: (bid: String, at: TimeInterval)?
     /// After one slow SpringBoard appState probe, stop probing for a minute.
     private static var springBoardProbeOffUntil: TimeInterval = 0
+    /// Same brake for the "is the app we touched last still in front" probe.
+    private static var appProbeOffUntil: TimeInterval = 0
 
     private func resolveForegroundBundleId() -> String? {
         let bid = resolveForegroundBundleIdUncached()
@@ -212,6 +214,42 @@ class ActionHandler {
         // one slow probe switches it off for a minute rather than paying it on
         // every call. Falls back to the sweep below, which pageSource in turn
         // survives by asking SpringBoard explicitly.
+        //
+        // SpringBoard also answers "in front" while a real app IS in front, which
+        // is why every read of a foreground app came back labelled
+        // com.apple.springboard. Ask the app this runner touched last before
+        // believing SpringBoard: one probe, and a background app answers no, so a
+        // real app wins here and SpringBoard keeps the home screen. Bounded like
+        // the probe below — if it is ever slow it switches itself off for a
+        // minute instead of taxing every read.
+        if nowMonotonic >= Self.appProbeOffUntil {
+            var appCandidates: [String] = []
+            for b in recentApps.prefix(3)
+            where b != "com.apple.springboard" && !appCandidates.contains(b) {
+                appCandidates.append(b)
+            }
+            if let last = Self.lastFront?.bid, last != "com.apple.springboard",
+               !appCandidates.contains(last) {
+                appCandidates.append(last)
+            }
+            if !appCandidates.isEmpty {
+                let appProbeStart = nowMonotonic
+                var frontApp: String?
+                for b in appCandidates.prefix(3) where frontApp == nil {
+                    if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground {
+                        frontApp = b
+                    }
+                }
+                let appProbeCost = nowMonotonic - appProbeStart
+                if appProbeCost > 1.0 {
+                    Self.appProbeOffUntil = nowMonotonic + 60
+                    iCTRLUITests.logBuffer.append(String(
+                        format: "🐌 last-app appState probe took %.0fms — off for 60s",
+                        appProbeCost * 1000))
+                }
+                if let frontApp = frontApp { return frontApp }
+            }
+        }
         if nowMonotonic >= Self.springBoardProbeOffUntil {
             let probeStart = nowMonotonic
             let sbFront = ForegroundApp.appState(forBundleID: "com.apple.springboard") == AppState.foreground.rawValue
@@ -9333,9 +9371,16 @@ class ActionHandler {
         case "pinch", "zoom":
             let scale = min(max(p["scale"]?.doubleValue ?? cmd.scale ?? 2.0, 0.05), 20.0)
             let velocity = p["velocity"]?.doubleValue ?? 1.0
-            app.pinch(withScale: CGFloat(scale), velocity: CGFloat(velocity))
+            // XCTest's multi-touch APIs assert they run on the main thread; the
+            // RPC handler runs on its own queue, so every gesture goes through
+            // onMain. Without this pinch and two_finger_tap came back as
+            // "Must be called on the main thread." — single-finger taps were
+            // unaffected because they synthesize events instead of using a
+            // XCTest gesture.
+            onMain { app.pinch(withScale: CGFloat(scale), velocity: CGFloat(velocity)) }
             return ([
                 "gesture": .string("pinch"),
+                "thread": .string("main"),
                 "bundle": .string(bundleId),
                 "scale": .double(scale),
                 "velocity": .double(velocity),
@@ -9346,9 +9391,10 @@ class ActionHandler {
         case "rotate":
             let angle = p["angle"]?.doubleValue ?? 0.7853981633974483
             let velocity = p["velocity"]?.doubleValue ?? 1.0
-            app.rotate(CGFloat(angle), withVelocity: CGFloat(velocity))
+            onMain { app.rotate(CGFloat(angle), withVelocity: CGFloat(velocity)) }
             return ([
                 "gesture": .string("rotate"),
+                "thread": .string("main"),
                 "bundle": .string(bundleId),
                 "angle_rad": .double(angle),
                 "velocity": .double(velocity),
@@ -9356,9 +9402,10 @@ class ActionHandler {
             ], nil)
 
         case "two_finger_tap", "twofinger", "two_finger":
-            app.twoFingerTap()
+            onMain { app.twoFingerTap() }
             return ([
                 "gesture": .string("two_finger_tap"),
+                "thread": .string("main"),
                 "bundle": .string(bundleId),
                 "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
             ], nil)
@@ -9371,12 +9418,15 @@ class ActionHandler {
                 return (nil, Self.badRequest("gesture type=press_drag needs from_x, from_y, to_x, to_y"))
             }
             let hold = max(0.05, (p["hold_ms"]?.doubleValue ?? 600) / 1000.0)
-            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            let start = origin.withOffset(CGVector(dx: fx, dy: fy))
-            let end = origin.withOffset(CGVector(dx: tx, dy: ty))
-            start.press(forDuration: hold, thenDragTo: end)
+            onMain {
+                let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+                let start = origin.withOffset(CGVector(dx: fx, dy: fy))
+                let end = origin.withOffset(CGVector(dx: tx, dy: ty))
+                start.press(forDuration: hold, thenDragTo: end)
+            }
             return ([
                 "gesture": .string("press_drag"),
+                "thread": .string("main"),
                 "bundle": .string(bundleId),
                 "from": .string("(\(Int(fx)),\(Int(fy)))"),
                 "to": .string("(\(Int(tx)),\(Int(ty)))"),
@@ -9547,17 +9597,30 @@ class ActionHandler {
         return lines
     }
 
-    private func pageText(_ bundleId: String) -> String {
-        var raw = pageLines(bundleId).joined(separator: "\n")
-        if raw.isEmpty {
-            raw = XCUIApplication(bundleIdentifier: bundleId).debugDescription
-        }
+    /// Every number blanked out, so two reads of the same screen compare equal.
+    private func blankedNumbers(_ raw: String) -> String {
         guard let re = try? NSRegularExpression(pattern: "[0-9]+(\\.[0-9]+)?", options: []) else {
             return raw
         }
         return re.stringByReplacingMatches(in: raw, options: [],
                                            range: NSRange(raw.startIndex..<raw.endIndex, in: raw),
                                            withTemplate: "#")
+    }
+
+    /// One read: the number-blanked text for hashing plus the readable lines for
+    /// evidence. chat_anchors needs both, and taking a second snapshot for the
+    /// readable copy would double the cost of the call.
+    private func pageTextAndLines(_ bundleId: String) -> (text: String, rawLines: [String]) {
+        var rawLines = pageLines(bundleId)
+        if rawLines.isEmpty {
+            let dd = XCUIApplication(bundleIdentifier: bundleId).debugDescription
+            if !dd.isEmpty { rawLines = dd.split(separator: "\n").map(String.init) }
+        }
+        return (blankedNumbers(rawLines.joined(separator: "\n")), rawLines)
+    }
+
+    private func pageText(_ bundleId: String) -> String {
+        return pageTextAndLines(bundleId).text
     }
 
     private func pageHash(_ s: String) -> String {
@@ -9659,43 +9722,188 @@ class ActionHandler {
         ], nil)
     }
 
-    /// The three questions the chat flow asks every turn: is send there, is a file card
-    /// on screen, is something running. Answered from the same single read.
+    /// One rendered page line, split back into the fields the renderer wrote.
+    private struct RenderedNode {
+        let type: String
+        let label: String
+        let value: String
+        let id: String
+        let at: String
+    }
+
+    private static func parseRenderedNodes(_ lines: [String]) -> [RenderedNode] {
+        var out: [RenderedNode] = []
+        out.reserveCapacity(lines.count)
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard !t.isEmpty else { continue }
+            let type = String(t.prefix(while: { $0 != "," }))
+            out.append(RenderedNode(type: type,
+                                    label: Self.quotedField(t, "label: '"),
+                                    value: Self.quotedField(t, "value: '"),
+                                    id: Self.quotedField(t, "id: '"),
+                                    at: Self.frameField(t)))
+        }
+        return out
+    }
+
+    private static func quotedField(_ line: String, _ marker: String) -> String {
+        guard let r = line.range(of: marker) else { return "" }
+        let rest = line[r.upperBound...]
+        guard let end = rest.firstIndex(of: "'") else { return "" }
+        return String(rest[..<end])
+    }
+
+    /// "{{12, 340}, {40, 20}}" → "12, 340", so a hit can be tapped by coordinate.
+    private static func frameField(_ line: String) -> String {
+        guard let open = line.range(of: "{{") else { return "" }
+        guard let close = line.range(of: "}", range: open.upperBound..<line.endIndex) else { return "" }
+        return String(line[open.upperBound..<close.lowerBound])
+    }
+
+    /// Chinese has no word boundaries, so those words match as substrings. Latin
+    /// words match as whole words (plus a plural s), because a plain substring
+    /// search fired "file" inside "profile" and "send" inside "sender".
+    private static func wordHit(_ text: String, _ words: [String]) -> Bool {
+        let lower = text.lowercased()
+        for w in words where !w.isEmpty {
+            let isLatin = w.unicodeScalars.allSatisfy { $0.isASCII }
+            if !isLatin {
+                if lower.contains(w) { return true }
+                continue
+            }
+            var from = lower.startIndex
+            while from < lower.endIndex, let r = lower.range(of: w, range: from..<lower.endIndex) {
+                let before: Character? = r.lowerBound == lower.startIndex
+                    ? nil : lower[lower.index(before: r.lowerBound)]
+                let after: Character? = r.upperBound == lower.endIndex
+                    ? nil : lower[r.upperBound]
+                let cleanBefore = before.map { !($0.isLetter || $0.isNumber) } ?? true
+                if cleanBefore {
+                    if after.map({ !($0.isLetter || $0.isNumber) }) ?? true { return true }
+                    if after == "s" {
+                        let next = lower.index(after: r.upperBound)
+                        let following: Character? = next == lower.endIndex ? nil : lower[next]
+                        if following.map({ !($0.isLetter || $0.isNumber) }) ?? true { return true }
+                    }
+                }
+                from = r.upperBound
+            }
+        }
+        return false
+    }
+
+    /// One read answers the per-turn chat questions, with evidence.
+    ///
+    /// The first version searched the whole rendered page for bare words, which
+    /// made it wrong in both directions: the home screen's 文件 app icon passed
+    /// its own icon label off as a file card, and a chat page with no send button
+    /// (idle mic in the field) came back all-false with nothing to show why.
+    /// Matching is per element and type-aware now: icons and app/window roots are
+    /// skipped, a file card has to be a control rather than a run of text that
+    /// mentions files, and every answer carries the lines it was based on, so a
+    /// surprise can be checked instead of guessed at.
     private func chatAnchors(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = nowMonotonic
         let p = cmd.rawParams ?? [:]
         let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
-        let norm = pageText(bundle)
-        let lower = norm.lowercased()
+        let read = pageTextAndLines(bundle)
+        let nodes = Self.parseRenderedNodes(read.rawLines)
 
-        var groups: [(String, [String])] = [
+        // Icons and app/window roots are chrome, not page content.
+        let skippedTypes: Set<String> = ["Icon", "Application", "Window", "StatusBar"]
+        var content: [RenderedNode] = []
+        var texts: [RenderedNode] = []
+        var skipped = 0
+        for n in nodes {
+            if skippedTypes.contains(n.type) { skipped += 1; continue }
+            content.append(n)
+            if n.type == "StaticText" { texts.append(n) }
+        }
+
+        let groups: [(String, [String])] = [
             ("send", ["\u{53d1}\u{9001}", "send"]),
             ("file_card", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"]),
             ("running", ["\u{8fd0}\u{884c}\u{4e2d}", "\u{6267}\u{884c}\u{4e2d}", "running", "\u{8fdb}\u{5ea6}", "progress"]),
             ("stop", ["\u{505c}\u{6b62}", "\u{53d6}\u{6d88}", "stop", "cancel"]),
             ("error", ["\u{5931}\u{8d25}", "\u{9519}\u{8bef}", "error", "failed"]),
+            // An empty chat field shows a mic instead of a send button, so "send:
+            // false" alone reads like a broken page. This says which idle state
+            // the field is in.
+            ("mic", ["\u{9ea6}\u{514b}\u{98ce}", "\u{542c}\u{5199}", "dictation", "microphone"]),
         ]
+
+        let wantSample = p["sample"]?.boolValue ?? false
+
+        var found: [String: JSONValue] = [:]
+        var evidence: [String: JSONValue] = [:]
+        var hitNames: [JSONValue] = []
+
+        func record(_ key: String, _ hits: [RenderedNode]) {
+            found[key] = .bool(!hits.isEmpty)
+            if !hits.isEmpty { hitNames.append(.string(key)) }
+            var arr: [JSONValue] = []
+            for n in hits.prefix(2) {
+                arr.append(.object([
+                    "type": .string(n.type),
+                    "label": .string(String(n.label.prefix(60))),
+                    "id": .string(String(n.id.prefix(60))),
+                    "at": .string(n.at),
+                ]))
+            }
+            evidence[key] = .array(arr)
+        }
+
+        for (name, words) in groups {
+            if name == "file_card" {
+                // A card is a control — cell, button, image. A paragraph that
+                // merely mentions a file is a chat message, and is reported
+                // separately instead of being counted as a card.
+                record("file_card", content.filter {
+                    $0.type != "StaticText" && Self.wordHit($0.label + " " + $0.value, words)
+                })
+                record("file_card_text", texts.filter {
+                    Self.wordHit($0.label + " " + $0.value, words)
+                })
+                continue
+            }
+            record(name, content.filter {
+                Self.wordHit($0.label + " " + $0.value + " " + $0.id, words)
+            })
+        }
 
         if let custom = p["keywords"]?.stringValue ?? cmd.text {
             let extra = custom.split(separator: "|")
                 .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
                 .filter { !$0.isEmpty }
-            if !extra.isEmpty { groups.append(("custom", extra)) }
+            if !extra.isEmpty {
+                record("custom", content.filter {
+                    Self.wordHit($0.label + " " + $0.value + " " + $0.id, extra)
+                })
+            }
         }
 
-        var found: [String: JSONValue] = [:]
-        var hitNames: [JSONValue] = []
-        for (name, words) in groups {
-            let hit = words.contains { lower.contains($0) }
-            found[name] = .bool(hit)
-            if hit { hitNames.append(.string(name)) }
-        }
-
-        return ([
+        let any = !hitNames.isEmpty
+        var out: [String: JSONValue] = [
             "bundle": .string(bundle),
-            "signature": .string(pageHash(norm)),
+            "signature": .string(pageHash(read.text)),
             "anchors": .object(found),
             "hit": .array(hitNames),
-            "any": .bool(!hitNames.isEmpty),
-        ], nil)
+            "any": .bool(any),
+            "evidence": .object(evidence),
+            "nodes": .int(content.count),
+            "nodes_skipped": .int(skipped),
+            "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+        ]
+        // An all-false answer nobody can check is worse than no answer: when
+        // nothing hit, hand back the page lines the judgement was made on.
+        if wantSample || !any {
+            var sample: [JSONValue] = []
+            for l in read.rawLines.prefix(60) {
+                sample.append(.string(String(l.trimmingCharacters(in: .whitespaces).prefix(140))))
+            }
+            out["sample"] = .array(sample)
+        }
+        return (out, nil)
     }
 }

@@ -417,7 +417,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "gesture",
-            description: "Two-finger gestures and long-press drags. pinch, rotate and two_finger_tap are real multi-touch gestures through XCTest; two fingers tracing independent paths has no public API, so that case is refused rather than faked with two separate single taps. press_drag holds at a point first and only then drags, which is what reordering, dragging files and long-press menus need.",
+            description: "Two-finger gestures and long-press drags. pinch, rotate and two_finger_tap are real multi-touch gestures through XCTest; two fingers tracing independent paths has no public API, so that case is refused rather than faked with two separate single taps. press_drag holds at a point first and only then drags, which is what reordering, dragging files and long-press menus need. Every gesture runs on the main thread, which XCTest multi-touch requires; each answer reports thread: main.",
             params: [
                 RPCParamDef(name: "type", type: "string", required: true, description: "pinch | rotate | two_finger_tap | press_drag"),
                 RPCParamDef(name: "scale", type: "double", required: false, description: "pinch only, 0.05...20, default 2.0 (>1 zooms in)"),
@@ -475,12 +475,13 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "chat_anchors",
-            description: "Answers the per-turn chat questions from a single read: is the send button there, is a file card on screen, is something running, is there a stop control, is an error showing. Extra words can be added through keywords, separated by |.",
+            description: "Answers the per-turn chat questions from a single read: send button, file card, something running, stop control, error, idle mic. Answers are per element instead of raw page text: icons and app/window roots are skipped, so a home screen icon can never be a file card; Latin words only match as whole words, so file does not fire inside profile; file_card needs a real control while file_card_text reports a message that merely mentions a file. Each answer carries the lines it came from, and an all-false answer carries the page lines it was based on.",
             params: [
                 RPCParamDef(name: "keywords", type: "string", required: false, description: "extra words to look for, separated by |"),
                 RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
+                RPCParamDef(name: "sample", type: "boolean", required: false, description: "include the first 60 page lines, to check a surprising answer"),
             ],
-            returns: "{bundle, signature, anchors{send,file_card,running,stop,error,custom?}, hit[], any}"
+            returns: "{bundle, signature, anchors{send,file_card,file_card_text,running,stop,error,mic,custom?}, hit[], any, evidence{key:[{type,label,id,at}]}, nodes, nodes_skipped, total_ms, sample?}"
         ),
     ]
 
