@@ -998,7 +998,47 @@ class ActionHandler {
             "one of its buttons' centers. Ref/element actions on the app underneath won't work until it is gone.", data: nil)
     }
 
+    /// Replays instead of repeating.
+    ///
+    /// A call that timed out may still have EXECUTED: the reply went out before the
+    /// work finished, and the log then shows the ⏱ ✓ line for it. Retrying such a
+    /// call blindly is how a message gets sent twice, a toggle gets flipped back, or
+    /// a dialog gets answered twice. A caller that labels its write actions with a
+    /// stable action_id gets the first answer back within a minute, marked replayed,
+    /// and the action does not run a second time.
+    private static var idemCache: [String: (at: TimeInterval, out: [String: JSONValue])] = [:]
+    private static let idemWindow: TimeInterval = 60
+
+    private static func pruneIdemCache() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if Self.idemCache.count > 64 {
+            Self.idemCache = Self.idemCache.filter { now - $0.value.at < Self.idemWindow }
+        }
+        if Self.idemCache.count > 256 { Self.idemCache.removeAll() }
+    }
+
     func dispatch(method: String, params: [String: JSONValue]?) -> ([String: JSONValue]?, JSONRPCError?) {
+        let replayId = (params?["action_id"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !replayId.isEmpty, let hit = Self.idemCache[replayId],
+           nowMonotonic - hit.at < Self.idemWindow {
+            var replayed = hit.out
+            replayed["replayed"] = .bool(true)
+            replayed["action_id"] = .string(replayId)
+            replayed["replayed_after_s"] = .double(((nowMonotonic - hit.at) * 1000).rounded() / 1000)
+            iCTRLUITests.logBuffer.append(
+                "♻️ \(method) replayed from action_id \(replayId) — not executed again")
+            return (replayed, nil)
+        }
+        let result = dispatchOnce(method: method, params: params)
+        if !replayId.isEmpty, let out = result.0 {
+            Self.idemCache[replayId] = (nowMonotonic, out)
+            Self.pruneIdemCache()
+        }
+        return result
+    }
+
+    private func dispatchOnce(method: String, params: [String: JSONValue]?) -> ([String: JSONValue]?, JSONRPCError?) {
         let cmd = ActionCommand(method: method, params: params)
         readFrame = nil
         if let t = cmd.elementType, let raws = Self.typeFilterRaws(t), raws.isEmpty {
