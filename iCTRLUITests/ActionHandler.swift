@@ -1678,6 +1678,15 @@ class ActionHandler {
             if let needle = cmd.text, !needle.isEmpty {
                 tail = all.filter { $0.localizedCaseInsensitiveContains(needle) }.suffix(n)
             }
+            // errors=true is the filter a caller actually reaches for: after a batch
+            // it wants the failures, not 500 lines of successful taps. ✗ is a failed
+            // action, ⚠ is the runner warning about itself, TIMEOUT is the reply that
+            // went out before the work finished.
+            if cmd.rawParams?["errors"]?.boolValue == true {
+                tail = Array(all.filter {
+                    $0.contains("\u{2717}") || $0.contains("\u{26a0}") || $0.contains("TIMEOUT")
+                }.suffix(n))
+            }
             return ([
                 "lines": .array(tail.map { .string($0) }),
                 "count": .int(tail.count),
@@ -9503,7 +9512,7 @@ class ActionHandler {
         let bg = onMain { UIApplication.shared.backgroundTimeRemaining }
         let bgSeconds: Double = (bg.isFinite && bg < 1_000_000) ? ((bg * 10).rounded() / 10) : -1
         let lum = onMain { Double(UIScreen.main.brightness) }
-        let idle = onMain { UIApplication.shared.isIdleTimerDisabled }
+        var idle = onMain { UIApplication.shared.isIdleTimerDisabled }
 
         let probeStart = nowMonotonic
         let app = XCUIApplication(bundleIdentifier: fg == "unknown" ? "com.apple.springboard" : fg)
@@ -9521,6 +9530,33 @@ class ActionHandler {
             warnings.append(.string("foreground bundle '\(fg)' did not answer a query"))
         }
 
+        // fix=true repairs only what a read-only check may touch: keep-awake gets
+        // re-armed and the read cache is dropped. Nothing that changes the screen
+        // happens here, because doctor has to stay safe to call before every batch
+        // — a health check that taps is a health check nobody runs.
+        let wantFix = cmd.rawParams?["fix"]?.boolValue == true
+        var fixed: [JSONValue] = []
+        if wantFix {
+            if !idle {
+                onMain { UIApplication.shared.isIdleTimerDisabled = true }
+                idle = onMain { UIApplication.shared.isIdleTimerDisabled }
+                if idle { fixed.append(.string("is_idle_timer_disabled")) }
+            }
+            if Self.pageCache != nil {
+                Self.pageCache = nil
+                fixed.append(.string("page_cache"))
+            }
+        }
+        // How stale the read the next call would reuse is, because a cached read
+        // from minutes ago is the difference between "already working" and a tap
+        // aimed at a screen that has moved on.
+        let cacheAge = Self.pageCache.map { nowMonotonic - $0.at } ?? -1
+        let recentErrors: [JSONValue] = iCTRLUITests.logBuffer.dump()
+            .split(separator: "\n")
+            .filter { $0.contains("\u{23f1} \u{2717}") || $0.contains("\u{26a0}") }
+            .suffix(5)
+            .map { .string(String($0.prefix(160))) }
+
         let info = Bundle.main.infoDictionary
         let out: [String: JSONValue] = [
             "version": .string((info?["CFBundleShortVersionString"] as? String ?? "?") +
@@ -9533,6 +9569,9 @@ class ActionHandler {
             "background_remaining_s": .double(bgSeconds),
             "config": .object(configSnapshot()),
             "app_cache_entries": .int(appCacheLoad().count),
+            "page_cache_age_s": .double(cacheAge < 0 ? -1 : (cacheAge * 1000).rounded() / 1000),
+            "recent_errors": .array(recentErrors),
+            "fixed": .array(fixed),
             "warnings": .array(warnings),
             "ok": .bool(warnings.isEmpty),
             "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),

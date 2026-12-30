@@ -75,6 +75,7 @@ struct RPCMethodRegistry {
             params: [
                 RPCParamDef(name: "text", type: "string", required: false, description: "Only return lines containing this substring — pass the method name to check one action."),
                 RPCParamDef(name: "max_elements", type: "number", required: false, description: "How many lines to return (default 80, max 500). Most recent last."),
+                RPCParamDef(name: "errors", type: "boolean", required: false, description: "Only return failures: ✗ (action failed), ⚠ (runner warning) and TIMEOUT lines. Meant for 'what went wrong in that batch' after a run, when the full tail is mostly successful taps."),
             ],
             returns: "{lines:[string], count, total, hint}"
         ),
@@ -439,9 +440,11 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "doctor",
-            description: "One read-only health check. Never taps, so it is safe before every batch. Reports the foreground app, whether a query against it answers and how long that took, brightness, keep-awake, the background window left, the config snapshot and any warnings.",
-            params: [],
-            returns: "{version, foreground_bundle, query_ok, probe_ms, brightness, is_idle_timer_disabled, background_remaining_s, config, app_cache_entries, warnings, ok, total_ms}"
+            description: "One read-only health check. Never taps, so it is safe before every batch. Reports the foreground app, whether a query against it answers and how long that took, brightness, keep-awake, the background window left, how stale the cached page read is, the last few error lines, the config snapshot and any warnings. fix=true re-arms keep-awake and drops the stale read cache — the only repairs that do not move the screen — and names what it fixed.",
+            params: [
+                RPCParamDef(name: "fix", type: "boolean", required: false, description: "re-arm keep-awake and drop the read cache; defaults to false"),
+            ],
+            returns: "{version, foreground_bundle, query_ok, probe_ms, brightness, is_idle_timer_disabled, background_remaining_s, config, app_cache_entries, page_cache_age_s, recent_errors[], fixed[], warnings, ok, total_ms}"
         ),
         RPCMethodDef(
             name: "app_cache",
