@@ -658,7 +658,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // Any app on the device, or a web page via Safari, can open this URL,
         // and the runner cannot tell who did. So it does not stop anything by
         // itself: it posts a confirmation whose Stop action needs the device
-        // unlocked. (The iCTRL app, once paired, stops the runner over the
+        // unlocked. (The Zhangduo app, once paired, stops the runner over the
         // encrypted channel instead and never comes here.)
         if host == "stop" {
             Self.logBuffer.append("🔗 zhangduo://stop — asking for confirmation on the device")
@@ -730,7 +730,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
     /// Accept a callback either as a full URL ("minis://home") or as a bare scheme
     /// ("minis" → "minis://"), so callers don't have to URL-encode a scheme.
-    /// The iCTRL app's URL scheme.
+    /// The Zhangduo app's URL scheme.
     static let companionScheme = "zhangduo-app"
 
     static func normalizeCallback(_ raw: String) -> URL? {
@@ -1416,14 +1416,14 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         let remoteTarget = params?["allow_remote_access"]?.boolValue ?? remoteAccessEnabled
         if params?["nearby_discovery"]?.boolValue == true && !nearbyEnabled {
             // Switching it ON widens who can reach the device, so it is
-            // accepted only from a caller on this device — the iCTRL app or a
+            // accepted only from a caller on this device — the Zhangduo app or a
             // computer over USB — like the toggle on the device's notification.
             guard remoteTarget else {
                 return (nil, JSONRPCError(code: -32602, message: "nearby_discovery needs allow_remote_access:true", data: nil))
             }
             guard params?[JSONRPCServer.peerSourceParam]?.stringValue == PeerSource.local.rawValue else {
                 return (nil, JSONRPCError(code: -32602,
-                                          message: "nearby_discovery can be switched on only from this device: the iCTRL app, a computer over USB, or the iCTRL notification",
+                                          message: "nearby_discovery can be switched on only from this device: the Zhangduo app, a computer over USB, or the Zhangduo notification",
                                           data: nil))
             }
         }
@@ -1489,7 +1489,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 self.keepRunning = false   // break the run loop → test ends cleanly
             }
             return ([
-                "message": .string("Server is shutting down. It will stop listening in ~1s. Re-launch the iCTRL runner to start it again (your token is preserved — no re-auth needed)."),
+                "message": .string("Server is shutting down. It will stop listening in ~1s. Re-launch the Zhangduo runner to start it again (your token is preserved — no re-auth needed)."),
                 "stopping": .bool(true),
             ], nil)
         }
@@ -1763,7 +1763,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         Self.logBuffer.append(value == "granted"
             ? "🌐 Local Network access: granted"
             : "🚫 Local Network access: denied — LAN clients can still connect in, but nearby discovery "
-              + "cannot advertise. Allow it in Settings › Privacy & Security › Local Network › iCTRLUITests-Runner")
+              + "cannot advertise. Allow it in Settings › Privacy & Security › Local Network › 掌舵 Runner")
         // Granted just now (the prompt was answered): don't make a waiting
         // nearby registration sit out its back-off.
         if value == "granted" { server?.retryNearbyNow() } else { scheduleLocalNetworkRecheck() }
@@ -1841,7 +1841,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// Fixed, because that notification is the control surface: its long-press
     /// actions are how you toggle remote access or stop the server. Posted under
     /// a fresh UUID each time it would pile up as duplicates and, worse, sink out
-    /// of reach as other apps deliver — exactly when you want to shut iCTRL off.
+    /// of reach as other apps deliver — exactly when you want to shut Zhangduo off.
     /// Re-posting under the SAME id replaces the old one and refreshes its
     /// delivery time, which is what floats it back to the top.
     private static let serverReadyNotifID = "ictrl.server.ready"
@@ -1885,7 +1885,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     ///
     /// Five minutes, not one: with no banner the only cost is a list reorder, and
     /// what actually matters is being near the top WHEN you go looking. Anything
-    /// delivered in between pushes iCTRL down by at most a few rows in that
+    /// delivered in between pushes Zhangduo down by at most a few rows in that
     /// window, while a shorter interval just burns wakeups on a run loop that is
     /// otherwise idle.
     private func startStatusRefresh(on runLoop: RunLoop) {

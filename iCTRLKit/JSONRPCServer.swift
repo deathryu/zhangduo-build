@@ -91,7 +91,7 @@ class JSONRPCServer {
             case .ready:
                 self.isRunning = true
                 self.onStateChange?(true)
-                self.log("🟢 iCTRL server ready on port \(self.port)")
+                self.log("🟢 Zhangduo server ready on port \(self.port)")
             case .failed(let error):
                 self.log("🔴 Server failed: \(error)")
                 self.isRunning = false
@@ -144,7 +144,7 @@ class JSONRPCServer {
         listener?.cancel()
         listener = nil
         isRunning = false
-        log("🔴 iCTRL server stopped")
+        log("🔴 Zhangduo server stopped")
     }
 
     // MARK: - Nearby (peer-to-peer) listener
@@ -675,7 +675,7 @@ class JSONRPCServer {
 
     private func handleSkill(connection: NWConnection) {
         let md = Self.bundledSkillMarkdown()
-            ?? "# iCTRL\n\nOperating manual resource missing. Fetch GET /schema for the machine-readable method list and guidance.\n"
+            ?? "# Zhangduo\n\nOperating manual resource missing. Fetch GET /schema for the machine-readable method list and guidance.\n"
         sendHTTPResponse(connection: connection, status: 200,
                          contentType: "text/markdown; charset=utf-8", body: md)
     }
@@ -772,14 +772,14 @@ class JSONRPCServer {
     private func handleLogs(connection: NWConnection) {
         // Auth-required (checked in route()). Content is still redacted as defense in depth.
         let logs = onLogsRequest?() ?? "(no logs available)"
-        let header = "# iCTRL logs (redacted — sensitive values masked)\n\n"
+        let header = "# Zhangduo logs (redacted — sensitive values masked)\n\n"
         sendHTTPResponse(connection: connection, status: 200, contentType: "text/plain; charset=utf-8", body: header + logs)
     }
 
     /// GET /logs/files — list persisted daily log files (survive crashes/restarts).
     private func handleLogFiles(connection: NWConnection) {
         let listing = onLogFilesRequest?() ?? "(no log files)"
-        let header = "# iCTRL persisted log files\n# GET /logs/history?date=YYYY-MM-DD to read one\n\n"
+        let header = "# Zhangduo persisted log files\n# GET /logs/history?date=YYYY-MM-DD to read one\n\n"
         sendHTTPResponse(connection: connection, status: 200, contentType: "text/plain; charset=utf-8", body: header + listing)
     }
 
@@ -796,7 +796,7 @@ class JSONRPCServer {
             }
         }
         let content = onLogHistoryRequest?(date) ?? "(no history log available)"
-        let header = "# iCTRL persisted log (redacted)\(date.map { " — \($0)" } ?? " — today")\n\n"
+        let header = "# Zhangduo persisted log (redacted)\(date.map { " — \($0)" } ?? " — today")\n\n"
         sendHTTPResponse(connection: connection, status: 200, contentType: "text/plain; charset=utf-8", body: header + content)
     }
 

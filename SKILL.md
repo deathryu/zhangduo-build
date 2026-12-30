@@ -1,12 +1,12 @@
 ---
 name: ictrl-phone-control
-description: Control an iPhone over HTTP to automate real apps — tap, type, swipe, read the screen's view tree, launch apps, take screenshots. Use when the user asks to operate a phone, drive an iOS app, automate a mobile task (search a product, check an order, fill a form), or inspect what's on a device's screen. The service is iCTRL, JSON-RPC 2.0 on port 8210; requests are encrypted, so drive it with a client downloaded from the device (a static CLI needing no interpreter, or a Python one) rather than hand-written HTTP.
+description: Control an iPhone over HTTP to automate real apps — tap, type, swipe, read the screen's view tree, launch apps, take screenshots. Use when the user asks to operate a phone, drive an iOS app, automate a mobile task (search a product, check an order, fill a form), or inspect what's on a device's screen. The service is 掌舵 (Zhangduo), JSON-RPC 2.0 on port 8210; requests are encrypted, so drive it with a client downloaded from the device (a static CLI needing no interpreter, or a Python one) rather than hand-written HTTP.
 skill_version: "1.98.26"
 ---
 
-# iCTRL — control an iPhone over HTTP
+# 掌舵 — control an iPhone over HTTP
 
-iCTRL runs on the iPhone and serves UI automation as **JSON-RPC 2.0 over HTTP, port 8210**, encrypted. Under 15K characters — **read it whole, once**, not in `head`/`grep` pieces.
+掌舵 runs on the iPhone and serves UI automation as **JSON-RPC 2.0 over HTTP, port 8210**, encrypted. Under 15K characters — **read it whole, once**, not in `head`/`grep` pieces.
 
 ## Quick start
 
@@ -111,7 +111,7 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 
 - **Default: `page_source{visible_only:true, max_children:50}`** — on-screen nodes only, well under 1s even on long feeds.
 - `filter:{text|label|type:"…"}` returns matching nodes + ancestors — cheap harvesting of repeated values (prices, titles).
-- **`tree_growth:true`**: the list keeps rows you scrolled past; iCTRL then reads only its visible cells (`visible_cells`). Long reads: `collect`; relaunching resets it.
+- **`tree_growth:true`**: the list keeps rows you scrolled past; 掌舵 then reads only its visible cells (`visible_cells`). Long reads: `collect`; relaunching resets it.
 - `enhanced:true`: whole tree + text drawn in images (`ocr_only`). Slower; only when asked.
 - **Thin tree?** When `channel.recommended` is `ocr` (or `sparse_hint`/`viewport_warning` appears), read with `screen_text`: text plus tap points.
 - `max_elements` (default 2000, cap 4000): on `truncated:true` narrow with `filter`/`visible_only`, don't raise it.
@@ -125,7 +125,7 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 ## Apps
 
 - `resolve_app` looks offline first (`opened_here` = launched on this device before — use it directly; then a built-in catalog), else the App Store. Only `opened_here` is about *this* device.
-- **`launch_app` is the real install test**: success = installed, error = not. Newer iOS refuses `list_apps`; it then lists only apps opened via iCTRL (`source:"opened_history"`). Never report "not installed" from a lookup or an empty list.
+- **`launch_app` is the real install test**: success = installed, error = not. Newer iOS refuses `list_apps`; it then lists only apps opened via 掌舵 (`source:"opened_history"`). Never report "not installed" from a lookup or an empty list.
 - `open_url{url}` opens any scheme / deep link / universal link — end with the caller's own scheme, if any, to hand control back.
 - **No target app**: reads and actions apply to what is on screen. Apps jump (login, payment, ads): after a surprise, read first.
 - Coordinate actions and `type` return `page_check`; **`same_page:false`** = the screen had changed, before the action, since you last saw it: read, check what you hit, fix.

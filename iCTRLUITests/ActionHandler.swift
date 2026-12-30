@@ -1040,7 +1040,7 @@ class ActionHandler {
             if c.area.contains(start) || waypoints.contains(where: c.area.contains) {
                 iCTRLUITests.logBuffer.append("🛑 \(method) refused: it touches an anti-bot check")
                 return (nil, JSONRPCError(code: -32602, message:
-                    "Not done: this \(method) touches the anti-bot check read moments ago (slider / puzzle). iCTRL " +
+                    "Not done: this \(method) touches the anti-bot check read moments ago (slider / puzzle). Zhangduo " +
                     "doesn't solve verification. Close it (its 关闭 / ×), back out, or stop and report the step as blocked " +
                     "by verification.", data: nil))
             }
@@ -1348,7 +1348,7 @@ class ActionHandler {
             let old: String
             if case .string(let h)? = data["hint"] { old = " " + h } else { old = "" }
             data["hint"] = .string("The screen changed after your last action reported \"no visible change\" — it " +
-                "did take effect, just late. Don't repeat it. iCTRL now waits longer for this app's reactions." + old)
+                "did take effect, just late. Don't repeat it. Zhangduo now waits longer for this app's reactions." + old)
             result = (data, nil)
         }
 
@@ -1368,7 +1368,7 @@ class ActionHandler {
             let old: String
             if case .string(let h)? = data["hint"] { old = " " + h } else { old = "" }
             data["hint"] = .string("This screen kept changing after the last action reported it settled (content " +
-                "loading late); this read is newer than that verdict. iCTRL now waits longer on this app's new screens." + old)
+                "loading late); this read is newer than that verdict. Zhangduo now waits longer on this app's new screens." + old)
             result = (data, nil)
         }
 
@@ -3916,7 +3916,7 @@ class ActionHandler {
                    "or {\"element_type\":\"all\"} to include system apps."
         if fromHistory {
             hint = "iOS refused app enumeration, so this lists only apps previously OPENED successfully " +
-                   "through iCTRL on this device (most recent first). Every entry is installed; an app " +
+                   "through Zhangduo on this device (most recent first). Every entry is installed; an app " +
                    "missing from here may still be installed — resolve_app{text:\"<name>\"} then " +
                    "launch_app to check."
         }
@@ -6319,7 +6319,7 @@ class ActionHandler {
                 "x": .double(area.minX), "y": .double(area.minY), "width": .double(area.width), "height": .double(area.height),
                 "covering_layer": .bool(true), "covered": .object(json(u)),
                 "note": .string("An anti-bot check covers this point, so the tap landed on it, not on '\(u.label)'. " +
-                                "iCTRL doesn't solve verification: close it or back out."),
+                                "Zhangduo doesn't solve verification: close it or back out."),
             ]
         }
         guard let top = stack?.top else { return under.map(json) }
@@ -6527,7 +6527,7 @@ class ActionHandler {
             blockedSeen[bid] = recent
             if kind == "captcha" {
                 if let a = b.area { lastChallenge = (bid, a.insetBy(dx: -60, dy: -120), nowMonotonic) }
-                advice.append("An anti-bot check (slider / puzzle / \"are you a robot\") is on screen. iCTRL will not " +
+                advice.append("An anti-bot check (slider / puzzle / \"are you a robot\") is on screen. Zhangduo will not " +
                     "solve it and refuses drags on it: don't try. Close it if it offers a way out (below), otherwise back " +
                     "out (返回, or relaunch the app), then slow down — or stop and report the step as blocked by verification.")
             } else {

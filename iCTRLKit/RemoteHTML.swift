@@ -18,8 +18,8 @@ enum RemoteHTML {
     /// Screen, the page opens in full screen with nothing of the browser around it.
     static let manifest: String = #"""
 {
-  "name": "iCTRL Remote",
-  "short_name": "iCTRL Remote",
+  "name": "掌舵 Remote",
+  "short_name": "掌舵 Remote",
   "start_url": "/remote?fullscreen=1",
   "scope": "/remote",
   "display": "fullscreen",
@@ -44,7 +44,7 @@ enum RemoteHTML {
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#09090b">
-<meta name="apple-mobile-web-app-title" content="iCTRL Remote">
+<meta name="apple-mobile-web-app-title" content="掌舵 Remote">
 <link rel="manifest" href="/remote/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/remote/icon.png">
 <link rel="icon" type="image/png" href="/remote/icon.png">

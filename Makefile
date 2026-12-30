@@ -46,8 +46,8 @@ PROBE_IPA     = BrightnessProbe.ipa
 # (see the PlistBuddy block below). Keep the three in step -- project.yml x2 and
 # here -- every time something ships. The Runner matters most: it is the process
 # that answers /whoami, so its CFBundleVersion is the one you read on the phone.
-SHIP_VERSION  ?= 1.0.28
-SHIP_BUILD    ?= 29
+SHIP_VERSION  ?= 1.0.29
+SHIP_BUILD    ?= 30
 
 # Signing identity is read from the freshly-built app (below, in `ipa`) so the
 # re-sign uses EXACTLY what xcodebuild chose from the Xcode project's automatic
@@ -119,6 +119,8 @@ ipa: build
 		|| $$PB -c "Add :CFBundleShortVersionString string $(SHIP_VERSION)" "$$PLIST"; \
 	$$PB -c "Set :CFBundleVersion $(SHIP_BUILD)" "$$PLIST" 2>/dev/null \
 		|| $$PB -c "Add :CFBundleVersion string $(SHIP_BUILD)" "$$PLIST"; \
+	$$PB -c "Set :NSLocalNetworkUsageDescription '掌舵 Runner 需要本地网络权限，用于在本机网络上提供自动化接口（127.0.0.1:8210）。'" "$$PLIST" 2>/dev/null \
+		|| $$PB -c "Add :NSLocalNetworkUsageDescription string '掌舵 Runner 需要本地网络权限，用于在本机网络上提供自动化接口（127.0.0.1:8210）。'" "$$PLIST"; \
 	printf 'runner version: %s (%s)\n' "$$($$PB -c 'Print :CFBundleShortVersionString' "$$PLIST")" "$$($$PB -c 'Print :CFBundleVersion' "$$PLIST")"
 	@echo "🔧 Stripping XCTest frameworks from Runner..."
 	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCTAutomationSupport.framework"

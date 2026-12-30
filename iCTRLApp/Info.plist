@@ -19,9 +19,9 @@
 			</array>
 		</dict>
 	</array>
-	<!-- Pairing files can be shared to iCTRL ("Open in" / share sheet) from
+	<!-- Pairing files can be shared to 掌舵 ("Open in" / share sheet) from
 	     Files, Mail, AirDrop or a chat app, for when the in-app picker cannot
-	     reach the file. Alternate rank: iCTRL is offered, never the default
+	     reach the file. Alternate rank: 掌舵 is offered, never the default
 	     opener for property lists. Copied in (not opened in place) and
 	     validated before it is stored. -->
 	<key>CFBundleDocumentTypes</key>
