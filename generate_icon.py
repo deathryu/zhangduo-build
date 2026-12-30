@@ -1,99 +1,93 @@
 #!/usr/bin/env python3
-"""Generate iCTRL app icon with proper font rendering."""
+"""Generate the 掌舵 app icon: a ship's wheel on a teal gradient.
 
-from PIL import Image, ImageDraw, ImageFont
+Pure geometry, no fonts and no macOS-only paths, so it runs on Windows too.
+Writes iCTRLApp/Assets.xcassets/AppIcon.appiconset/icon_1024x1024.png as an
+RGB PNG with no alpha channel (the App Store asset check rejects alpha).
+
+Adjust the constants below to retune the mark.
+"""
+
+import math
+import os
+
+from PIL import Image, ImageDraw
 
 SIZE = 1024
-CENTER = SIZE // 2
+SS = 4                      # supersampling factor
+N = SIZE * SS
+CX = CY = N / 2.0
 
-img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-draw = ImageDraw.Draw(img)
+# background
+BG_TOP = (15, 74, 92)
+BG_BOTTOM = (22, 138, 155)
+BG_GLOW = (40, 180, 200)
 
-# Background gradient
-for y in range(SIZE):
-    for x in range(SIZE):
-        t = (x + y) / (2 * SIZE)
-        r = int(30 * (1 - t) + 13 * t)
-        g = int(34 * (1 - t) + 15 * t)
-        b = int(53 * (1 - t) + 26 * t)
-        img.putpixel((x, y), (r, g, b, 255))
+# mark
+WHEEL_TOP = (255, 255, 255)
+WHEEL_BOTTOM = (228, 251, 254)
+RING_RGB = (255, 255, 255)
+RING_WIDTH = 4 * SS
+RING_RADII = (238, 292)
 
-# Load fonts
-font_i = ImageFont.truetype("/System/Library/Fonts/SF-Pro-Rounded-Bold.otf", 300)
-font_ctrl = ImageFont.truetype("/System/Library/Fonts/SF-Pro-Rounded-Bold.otf", 270)
+LINE_WIDTH = 34             # spoke and rim thickness, in design px
+R_TIP = 432                 # spoke end radius
+R_RIM = 352                 # rim radius
+R_HUB = 60                  # hub radius
+SPOKES = 8
 
-# Measure "i" and "CTRL" actual rendered bounds
-i_bbox = font_i.getbbox("i")
-ctrl_bbox = font_ctrl.getbbox("CTRL")
 
-i_w = i_bbox[2] - i_bbox[0]
-i_h = i_bbox[3] - i_bbox[1]
-ctrl_w = ctrl_bbox[2] - ctrl_bbox[0]
-ctrl_h = ctrl_bbox[3] - ctrl_bbox[1]
+def vgrad(size, top, bottom):
+    img = Image.new("RGB", (size, size))
+    draw = ImageDraw.Draw(img)
+    for y in range(size):
+        t = y / (size - 1)
+        draw.line([(0, y), (size, y)],
+                  fill=tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3)))
+    return img
 
-# Total width and max height for centering
-spacing = 8
-total_w = i_w + spacing + ctrl_w
-max_h = max(i_h, ctrl_h)
 
-# True center position
-text_left = (SIZE - total_w) // 2
-text_top_center = (SIZE - max_h) // 2
+def wheel_mask():
+    mask = Image.new("L", (N, N), 0)
+    draw = ImageDraw.Draw(mask)
+    lw = LINE_WIDTH * SS
+    r_tip, r_rim, r_hub = R_TIP * SS, R_RIM * SS, R_HUB * SS
+    for i in range(SPOKES):
+        a = math.radians(i * 360.0 / SPOKES - 90)
+        x1, y1 = CX + math.cos(a) * r_hub, CY + math.sin(a) * r_hub
+        x2, y2 = CX + math.cos(a) * r_tip, CY + math.sin(a) * r_tip
+        draw.line([x1, y1, x2, y2], fill=255, width=lw)
+        for x, y in ((x1, y1), (x2, y2)):
+            draw.ellipse([x - lw / 2, y - lw / 2, x + lw / 2, y + lw / 2], fill=255)
+    draw.ellipse([CX - r_rim, CY - r_rim, CX + r_rim, CY + r_rim], outline=255, width=lw)
+    draw.ellipse([CX - r_hub, CY - r_hub, CX + r_hub, CY + r_hub], fill=255)
+    return mask
 
-# "i" position — align baseline with CTRL
-i_x = text_left - i_bbox[0]
-i_y = text_top_center - i_bbox[1]
 
-# "CTRL" position — align vertically by baseline
-ctrl_x = text_left + i_w + spacing - ctrl_bbox[0]
-# Align baselines: "i" bottom = i_y + i_bbox[3], "CTRL" bottom = ctrl_y + ctrl_bbox[3]
-ctrl_y = (i_y + i_bbox[3]) - ctrl_bbox[3]
+def main():
+    img = vgrad(N, BG_TOP, BG_BOTTOM)
 
-# Orbit center = visual center of the text block
-orbit_cx = text_left + total_w // 2
-orbit_cy = text_top_center + max_h // 2
+    glow = Image.new("L", (N, N), 0)
+    gdraw = ImageDraw.Draw(glow)
+    for k in range(24, 0, -1):
+        r = N * 0.62 * k / 24.0
+        gdraw.ellipse([CX - r, CY - r, CX + r, CY + r], fill=int(30 * (1 - k / 24.0) ** 1.5))
+    img = Image.composite(Image.new("RGB", (N, N), BG_GLOW), img, glow)
 
-def draw_arc(cx, cy, radius, start_angle, end_angle, color, width, alpha=255):
-    overlay = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(overlay)
-    bbox = [cx - radius, cy - radius, cx + radius, cy + radius]
-    odraw.arc(bbox, start_angle, end_angle, fill=color + (alpha,), width=width)
-    img.alpha_composite(overlay)
+    draw = ImageDraw.Draw(img)
+    for r in RING_RADII:
+        rr = r * SS
+        draw.ellipse([CX - rr, CY - rr, CX + rr, CY + rr], outline=RING_RGB, width=RING_WIDTH)
 
-# Orbits centered on text
-draw_arc(orbit_cx, orbit_cy, 270, -160, 200, (0, 153, 255), 7, 90)
-draw_arc(orbit_cx, orbit_cy, 330, -150, 210, (0, 120, 230), 5, 45)
-draw_arc(orbit_cx, orbit_cy, 390, -140, 220, (80, 60, 200), 3, 22)
+    img.paste(vgrad(N, WHEEL_TOP, WHEEL_BOTTOM), (0, 0), wheel_mask())
 
-# Draw "i" in cyan
-i_overlay = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-ImageDraw.Draw(i_overlay).text((i_x, i_y), "i", font=font_i, fill=(0, 200, 255, 255))
-img.alpha_composite(i_overlay)
+    out = img.resize((SIZE, SIZE), Image.LANCZOS).convert("RGB")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "iCTRLApp", "Assets.xcassets", "AppIcon.appiconset",
+                        "icon_1024x1024.png")
+    out.save(path, "PNG", optimize=True)
+    print("wrote %s (%d B, %dx%d RGB)" % (path, os.path.getsize(path), SIZE, SIZE))
 
-# Draw "CTRL" in white
-ctrl_overlay = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-ImageDraw.Draw(ctrl_overlay).text((ctrl_x, ctrl_y), "CTRL", font=font_ctrl, fill=(255, 255, 255, 255))
-img.alpha_composite(ctrl_overlay)
 
-# "i" dot glow — find rendered dot position
-i_dot_cx = i_x + i_bbox[0] + i_w // 2
-i_dot_cy = i_y + i_bbox[1] + 20  # top of "i" glyph
-
-for r in range(45, 0, -1):
-    alpha = int(60 * (1 - r / 45))
-    glow = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).ellipse(
-        [i_dot_cx - r, i_dot_cy - r, i_dot_cx + r, i_dot_cy + r],
-        fill=(0, 229, 255, alpha)
-    )
-    img.alpha_composite(glow)
-
-# Particles
-for px, py, pr, pc in [(820, 340, 5, (0, 204, 255, 100)), (190, 690, 4, (123, 66, 246, 90)), (765, 725, 4, (0, 136, 255, 65))]:
-    p = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    ImageDraw.Draw(p).ellipse([px - pr, py - pr, px + pr, py + pr], fill=pc)
-    img.alpha_composite(p)
-
-output = "iCTRLApp/Assets.xcassets/AppIcon.appiconset/icon_1024x1024.png"
-img.save(output, "PNG")
-print(f"✅ Icon saved to {output}")
+if __name__ == "__main__":
+    main()
