@@ -521,6 +521,11 @@ final class ConsoleFlow: ObservableObject {
             record(.dim, caps.setBrightness(dimLevel), elapsed: lap())
         }
 
+        // Remembered so step 7 can put the switch back the way it found it.
+        // A run must not silently undo a keep-awake the operator turned on:
+        // that reset is what made the switch look like it never stuck.
+        let keepAwakeAtStart = caps.keepAwake
+
         if ZDParamStore.bool("flow_skip_keepawake") {
             record(.keepAwake, .pass("已跳过（调试参数）。"), elapsed: 0)
         } else {
@@ -535,11 +540,15 @@ final class ConsoleFlow: ObservableObject {
             // 7 — restore, unconditionally
             clock = CFAbsoluteTimeGetCurrent()
             let brightnessBack = caps.restoreBrightness()
-            let awakeBack = caps.setKeepAwake(false)
+            // Only release the wake lock this run took. If it was already on
+            // before the run started, leave it on.
+            let awakeBack = caps.setKeepAwake(keepAwakeAtStart)
             let restoreOK = brightnessBack.ok && awakeBack.ok
             record(.restore,
                    restoreOK
-                       ? .pass("亮度已恢复，常亮已关。", backend: .host, detail: brightnessBack.detail)
+                       ? .pass(keepAwakeAtStart ? "亮度已恢复，常亮按原设置保持开启。"
+                                                : "亮度已恢复，常亮已关。",
+                               backend: .host, detail: brightnessBack.detail)
                        : .fail("恢复不完整：\(brightnessBack.summary) / \(awakeBack.summary)", backend: .host),
                    elapsed: lap())
         }
