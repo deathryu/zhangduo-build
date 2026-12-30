@@ -114,6 +114,11 @@ enum ZDParamStore {
         .int("flow_home_settle_ms", ZDParamGroup.flow, "回主屏后等待 ms", 700, 0...3000, step: 100),
         .toggle("flow_home_verify", ZDParamGroup.flow, "回主屏后校验前台", true,
                 note: "回主屏后实测前台是不是真的 SpringBoard；不是就再切一次，仍不是则这一步报失败、不再往下读。"),
+        .toggle("flow_bg_task", ZDParamGroup.flow, "后台任务保活", true,
+                note: "回主屏会把掌舵送到后台，iOS 随后冻结它，发往 Runner 的请求要等 App 被唤醒才发得出去"
+                    + "（实测 48s／84s／143s，跳过回主屏只有 0.9s）。打开后整个流程跑在 beginBackgroundTask 额度内。"),
+        .int("flow_bg_warn_ms", ZDParamGroup.flow, "后台额度告警 ms", 25000, 3000...60000, step: 1000,
+             note: "读屏那步报出的剩余后台额度低于这个值就在控制台标出警告。额度由系统给，App 指定不了，这里只影响提示。"),
 
         // ── 通道探测 ────────────────────────────────────────────────────
         .int("chan_silent_ms", ZDParamGroup.channel, "连上后等多久算 silent ms", 1500, 200...8000,

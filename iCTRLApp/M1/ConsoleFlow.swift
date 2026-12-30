@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// The end-to-end run M1 was scoped around, as one button:
 /// dim → read the screen → locate → tap → keep awake → restore.
@@ -36,6 +37,11 @@ final class ConsoleFlow: ObservableObject {
     @Published private(set) var steps: [Step] = []
     @Published private(set) var running = false
     @Published private(set) var lastError: String?
+
+    /// Set by the background-task expiration handler. The system taking the time
+    /// back is the one fact that explains a run stalling halfway with no error at
+    /// all: the process was frozen, not waiting on anything.
+    private var bgExpired = false
 
     /// Where the dim step aims. 0.05 is below this panel's floor, so the
     /// read-back saturates to 0 — the intended "as dark as it goes", and the
@@ -89,7 +95,35 @@ final class ConsoleFlow: ObservableObject {
         guard !running else { return }
         running = true
         reset()
-        defer { running = false }
+
+        // iOS freezes a backgrounded app within seconds. This flow's whole point
+        // is to send this console to the background — that is what 回主屏 means —
+        // and then keep talking to the runner, so 1.0.17 measured 48s, 84s and
+        // 143s for a read the runner itself finished in 349ms. Three different
+        // durations for the same call rules out any timeout: the process was
+        // suspended with the call still pending, and each number tracks how long
+        // until someone happened to bring the console back. Skipping 回主屏
+        // measured 895ms and the delay vanished, which is what settles it.
+        //
+        // beginBackgroundTask buys time to keep executing, and it has to be asked
+        // for from the foreground: once suspended, no code here runs to make the
+        // request. So it goes above step 1, and everything — including 恢复, which
+        // must run on every path — happens inside it.
+        bgExpired = false
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        if ZDParamStore.bool("flow_bg_task") {
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "zhangduo.flow") { [weak self] in
+                // The system took the time back. Record it and hand the task in,
+                // or the app is killed instead of merely suspended.
+                self?.bgExpired = true
+            }
+        }
+        let bgRequested = bgTask != .invalid
+
+        defer {
+            if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
+            running = false
+        }
 
         // Every step below can be skipped on its own, so the values they hand
         // to each other are declared here: what step 2 produces, step 3 reads,
@@ -294,6 +328,15 @@ final class ConsoleFlow: ObservableObject {
                                             backend: .runner,
                                             detail: detail),
                                elapsed: lap())
+                        // How much background time this run is actually running on.
+                        // This is the one place where the answer is observable: the
+                        // read is the step that crosses the suspension boundary, so
+                        // if the grant worked, this prints a real budget instead of
+                        // "unrestricted". LiveContainer loads the guest inside the
+                        // host process, so whether this grant exists at all is a
+                        // question only a run can answer.
+                        record(.read, .pass(backgroundNote(requested: bgRequested, expired: bgExpired),
+                                            backend: .host, detail: [:]), elapsed: 0)
                         // The probe is the whole point of a diagnostic run, and
                         // Step.detail is a String the view actually renders — a
                         // dictionary in `detail` would have been invisible.
@@ -501,6 +544,33 @@ final class ConsoleFlow: ObservableObject {
                    elapsed: lap())
         }
 
+        // If the grant ran out mid-run, say so. From that point on the app was
+        // frozen between steps, so the durations above measure time nobody was
+        // executing rather than the runner being slow. Recorded as a note, not a
+        // failure: the run itself may still have done everything it was asked to.
+        if bgRequested && bgExpired {
+            record(.restore,
+                   .pass("后台额度中途用尽——从某一步起掌舵被冻结，各步耗时会偏大，不代表 Runner 慢。",
+                         backend: .host, detail: [:]),
+                   elapsed: 0)
+        }
+
+    }
+
+    /// What the system says is left of this run's background time. While the app
+    /// is in the foreground it reports a practically infinite value, so anything
+    /// under a minute means the flow really is executing while backgrounded. That
+    /// number decides whether one press can finish the whole sequence, or whether
+    /// the orchestration has to move into the runner instead: a frozen app cannot
+    /// read a reply no matter how the steps are ordered.
+    private func backgroundNote(requested: Bool, expired: Bool) -> String {
+        guard requested else { return "后台额度：未申请（「后台任务保活」关着）——回主屏后掌舵会被冻结" }
+        if expired { return "后台额度：已被系统收回——剩下的步骤会被冻结" }
+        let remain = UIApplication.shared.backgroundTimeRemaining
+        if remain > 600 { return "后台额度：未受限（此刻按前台额度计）" }
+        let warnAt = Double(ZDParamStore.int("flow_bg_warn_ms")) / 1000
+        let flag = remain < warnAt ? "，低于告警线 \(Int(warnAt))s" : ""
+        return "后台额度：剩余 " + String(format: "%.1fs", remain) + flag
     }
 
     private func record(_ phase: Phase, _ outcome: ZD.Outcome, elapsed: Int) {
