@@ -385,6 +385,14 @@ struct RPCMethodRegistry {
             returns: "{text, length, has_strings, change_count, note?}"
         ),
         RPCMethodDef(
+            name: "pasteboard_set",
+            description: "Write the general pasteboard. Paired with a long press and 粘贴 it is the fallback for a field that ignores typed text — web views and IME-hostile inputs mostly — and it is also how text is handed over without typing at all.",
+            params: [
+                RPCParamDef(name: "text", type: "string", required: false, description: "text to put on the pasteboard; empty clears it"),
+            ],
+            returns: "{written, empty, note?}"
+        ),
+        RPCMethodDef(
             name: "config.get",
             description: "Read the runner's persisted config. Alias: config_get. Keys live under the UserDefaults prefix zhangduo.cfg. and survive relaunch, DDI remount and host-app restarts. Anything not explicitly set comes back as its built-in fallback.",
             params: [],
@@ -413,8 +421,9 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "steps", type: "array", required: false, description: "Method names or {method, params} objects, e.g. [\"home\", \"page_source\"]"),
                 RPCParamDef(name: "stop_on_error", type: "boolean", required: false, description: "true (default) stops at the first failing step"),
                 RPCParamDef(name: "include_results", type: "boolean", required: false, description: "true includes each step's own result payload"),
+                RPCParamDef(name: "pre_cleanup", type: "boolean", required: false, description: "true runs cleanup before the first step: drops element refs, re-arms the breaker. Default false, because a flow that continues from the previous call's refs must not lose them"),
             ],
-            returns: "{steps, ran, all_ok, total_ms, budget_ms, results, failed_at?}"
+            returns: "{steps, ran, all_ok, total_ms, budget_ms, pre_cleanup, results, failed_at?}"
         ),
         RPCMethodDef(
             name: "gesture",

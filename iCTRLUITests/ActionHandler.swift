@@ -1693,7 +1693,7 @@ class ActionHandler {
             return collect(cmd)
         case "scroll":
             return scroll(cmd)
-        case "type":
+        case "type", "type_text":
             return typeText(cmd)
         case "clear_text":
             return clearText(cmd)
@@ -1794,6 +1794,8 @@ class ActionHandler {
             return setIdleTimer(cmd)
         case "pasteboard_get":
             return pasteboardGet()
+        case "pasteboard_set":
+            return pasteboardSet(cmd)
         case "config.get", "config_get":
             return configGet()
         case "config.set", "config_set":
@@ -1836,6 +1838,7 @@ class ActionHandler {
         "search_apps", "snapshot_bench", "swipe", "tap", "tap_element",
         "screen_text", "ocr", "terminate_app", "type", "ui_tree", "unlock", "view_tree", "wait",
         "set_brightness", "get_brightness", "set_idle_timer", "pasteboard_get",
+        "pasteboard_set", "type_text",
         "config.get", "config_get", "config.set", "config_set",
         "status", "runner_status", "flow.run", "flow_run",
         "gesture", "cleanup", "doctor", "app_cache",
@@ -3420,6 +3423,24 @@ class ActionHandler {
         return (out, nil)
     }
 
+    /// Write the general pasteboard.
+    ///
+    /// Paired with a long press and 粘贴 this is the fallback for a field that
+    /// ignores typed text — web views and IME-hostile inputs mostly. It is also how
+    /// a caller hands text to the user without needing to type at all.
+    private func pasteboardSet(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let text = cmd.rawParams?["text"]?.stringValue ?? cmd.text ?? ""
+        onMain { UIPasteboard.general.string = text }
+        var out: [String: JSONValue] = [
+            "written": .int(text.count),
+            "empty": .bool(text.isEmpty),
+        ]
+        if text.isEmpty {
+            out["note"] = .string("Wrote an empty string, so the pasteboard is cleared.")
+        }
+        return (out, nil)
+    }
+
     // MARK: - Runner-side config / status / flow (zhangduo addition)
     //
     // These sit on the runner, not the host: this is the port still answering
@@ -3634,6 +3655,17 @@ class ActionHandler {
         let stopOnError = cmd.rawParams?["stop_on_error"]?.boolValue ?? true
         let includeResults = cmd.rawParams?["include_results"]?.boolValue ?? false
 
+        // Opt-in, not default: cleanup drops element refs and re-arms the breaker,
+        // which is what a flow wants when it starts a fresh piece of work after a
+        // wedged batch — and exactly what it must not do when it continues from the
+        // refs the previous call just handed out. Default false keeps 1.0.29
+        // behaviour byte for byte.
+        var preCleanupRan = false
+        if cmd.rawParams?["pre_cleanup"]?.boolValue == true {
+            _ = cleanup(ActionCommand(method: "cleanup", params: nil))
+            preCleanupRan = true
+        }
+
         var rows: [JSONValue] = []
         var failedAt: String?
         let flowStart = nowMonotonic
@@ -3664,6 +3696,7 @@ class ActionHandler {
             "all_ok": .bool(failedAt == nil && rows.count == steps.count),
             "total_ms": .int(Int(((nowMonotonic - flowStart) * 1000).rounded())),
             "budget_ms": .int(budgetMs),
+            "pre_cleanup": .bool(preCleanupRan),
             "results": .array(rows),
         ]
         if let stop = failedAt { out["failed_at"] = .string(stop) }
