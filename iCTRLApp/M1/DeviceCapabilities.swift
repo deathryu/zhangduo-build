@@ -57,7 +57,6 @@ final class DeviceCapabilities: ObservableObject {
         brightness = Double(UIScreen.main.brightness)
         keepAwake = UIApplication.shared.isIdleTimerDisabled
     }
-    }
 
     /// Set the panel backlight (0...1).
     ///
