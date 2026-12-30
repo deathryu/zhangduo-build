@@ -182,8 +182,8 @@ ipa: build
 	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string zhangduo" "$$PLIST"
 	@echo "🏷  Setting the Runner display name..."
 	@PLIST="$(BUILD_DIR)/$(RUNNER_APP)/Info.plist"; \
-	/usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Zhangduo Runner" "$$PLIST" 2>/dev/null || \
-	/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Zhangduo Runner" "$$PLIST"
+	/usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 掌舵 Runner" "$$PLIST" 2>/dev/null || \
+	/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 掌舵 Runner" "$$PLIST"
 	@echo "📡 Declaring the nearby Bonjour service type..."
 	@# Advertising _zhangduo._tcp (nearby discovery) fails with NoAuth unless the
 	@# app declares the type. Only the nearby listener depends on it.

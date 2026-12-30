@@ -41,6 +41,14 @@ final class DeviceCapabilities: ObservableObject {
         // initialisers: those run outside this actor's isolation.
         brightness = Double(UIScreen.main.brightness)
         keepAwake = UIApplication.shared.isIdleTimerDisabled
+        // A keep-awake the operator switched on has to survive a relaunch:
+        // without this, every restart quietly re-arms the system lock exactly
+        // when a long control session needs it off. This only covers the spans
+        // where this app is in front, which is all iOS lets a single app do.
+        if DeviceCapabilities.persistedKeepAwake(), !keepAwake {
+            UIApplication.shared.isIdleTimerDisabled = true
+            keepAwake = true
+        }
     }
 
     // MARK: - Brightness
@@ -48,6 +56,7 @@ final class DeviceCapabilities: ObservableObject {
     func refresh() {
         brightness = Double(UIScreen.main.brightness)
         keepAwake = UIApplication.shared.isIdleTimerDisabled
+    }
     }
 
     /// Set the panel backlight (0...1).
@@ -140,10 +149,21 @@ final class DeviceCapabilities: ObservableObject {
 
     // MARK: - Keep awake
 
+    private static let keepAwakeKey = "zhangduo.keepAwake"
+
+    static func persistedKeepAwake() -> Bool {
+        UserDefaults.standard.bool(forKey: keepAwakeKey)
+    }
+
+    private static func persistKeepAwake(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: keepAwakeKey)
+    }
+
     @discardableResult
     func setKeepAwake(_ on: Bool) -> ZD.Outcome {
         UIApplication.shared.isIdleTimerDisabled = on
         keepAwake = UIApplication.shared.isIdleTimerDisabled
+        DeviceCapabilities.persistKeepAwake(keepAwake)
         let note = on
             ? "常亮已开（本 App 处于前台时段内不会自动锁屏）。"
             : "常亮已关，恢复系统自动锁定。"

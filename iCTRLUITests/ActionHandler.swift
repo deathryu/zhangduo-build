@@ -3646,12 +3646,44 @@ class ActionHandler {
             }
         }
 
+        // One more chance before calling it a failure: a press can land while the
+        // screen is mid-animation or held by a sheet that just dismissed, and the
+        // poll above would have expired inside that window. Rounds and spacing are
+        // configurable because how long this needs depends on what is on screen.
+        var extraRounds = 0
+        if !landed {
+            let rounds = max(0, min(5, Self.cfgInt("home_confirm_retry") ?? 1))
+            let delayMs = max(50, min(2000, Self.cfgInt("home_confirm_delay_ms") ?? 250))
+            for _ in 0..<rounds {
+                extraRounds += 1
+                iCTRLUITests.logBuffer.append("home: extra round \(extraRounds)")
+                _ = ObjCException.catching { XCUIDevice.shared.press(.home) }
+                usleep(useconds_t(delayMs * 1000))
+                if leftForeground() { landed = true; break }
+            }
+        }
+
         guard landed else {
+            // Say WHICH check disagreed instead of one flat failure: a locked
+            // device, a sheet holding focus, and a dead foreground probe all land
+            // here but need different fixes.
+            let frontNow = ForegroundApp.frontmostPID()
+            let sbNow = springboardPID > 0
+                ? springboardPID
+                : ForegroundApp.processID(forBundleID: springboard)
+            var why = "both the Home press and activating SpringBoard left the front app unchanged"
+            if frontNow <= 0 {
+                why = "the foreground probe returned no pid, so nothing could be verified"
+            } else if sbNow > 0 && frontNow != sbNow {
+                why = "another app still owns the foreground after both attempts"
+            }
             return (nil, .serverError(
-                "Could not leave '\(before ?? "the foreground app")': both the Home button and "
-                + "activating SpringBoard failed to background it. A modal alert or system sheet can hold "
-                + "focus — check page_source for a dialog and dismiss it — or the device may be locked "
-                + "(call is_locked)."
+                "Could not leave the foreground app: " + why
+                + ". A modal alert or system sheet can hold focus, so check page_source for a dialog and "
+                + "dismiss it, or the device may be locked (call is_locked). diagnostics: frontmost_pid="
+                + String(frontNow) + " springboard_pid=" + String(sbNow)
+                + " extra_rounds=" + String(extraRounds)
+                + " springboard_state=" + String(springBoardStateIfCheap())
             ))
         }
         // At the home screen the front pid is SpringBoard's: learn it, for
