@@ -40,7 +40,7 @@ final class RunnerClient {
     }
 
     /// What the runner shows in its approval prompt and client list.
-    static let clientName = "iCTRL App"
+    static let clientName = "掌舵 App"
     private static let keychainAccount = "runner-admin"
 
     private struct Record: Codable {

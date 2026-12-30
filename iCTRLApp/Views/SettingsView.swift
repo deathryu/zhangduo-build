@@ -118,7 +118,7 @@ struct SettingsView: View {
             if launchFailed {
                 Section {
                     Label {
-                        Text("Couldn't open the runner. Install iCTRLUITests-Runner with SideStore (or your own signing), then try again.")
+                        Text("Couldn't open the runner. Install zhangduoUITests-Runner with SideStore (or your own signing), then try again.")
                             .font(.footnote)
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill")

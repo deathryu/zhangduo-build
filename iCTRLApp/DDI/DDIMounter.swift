@@ -32,8 +32,8 @@ enum DDIError: LocalizedError {
             return "\(app) isn't connected. The tunnel doesn't survive a reboot — "
                  + "open \(app) and connect it (step 1), then mount again."
         case .localNetworkDenied:
-            return "iOS blocked the connection to the tunnel: Local Network access is off for iCTRL. "
-                 + "Turn it on in Settings → Privacy & Security → Local Network (or Settings → iCTRL), then mount again."
+            return "iOS blocked the connection to the tunnel: Local Network access is off for 掌舵. "
+                 + "Turn it on in Settings → Privacy & Security → Local Network (or Settings → 掌舵), then mount again."
         case .tunnelUnavailable(let why):
             return "Can't reach the device's debug service: \(why)"
         case .ffi(let op, let msg):
@@ -272,7 +272,7 @@ final class DDIMounter: ObservableObject {
             try ptr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { sa in
                 try check("Connecting to the device") {
                     tunnel_create_rppairing(sa, idevice_socklen_t(MemoryLayout<sockaddr_in>.size),
-                                            "iCTRL", pairing, nil, nil, &adapter, &handshake)
+                                            "掌舵", pairing, nil, nil, &adapter, &handshake)
                 }
             }
         }
