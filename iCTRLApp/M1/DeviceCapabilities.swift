@@ -24,7 +24,14 @@ final class DeviceCapabilities: ObservableObject {
 
     /// Brightness the user had before the console touched it, so a run can put
     /// it back. Only set when a dim is applied, never overwritten by a restore.
-    private var brightnessBeforeDim: Double?
+    ///
+    /// Also written through to UserDefaults. The value has to outlive the
+    /// process: if the app is killed between a dim and its restore, the memory
+    /// holding this is gone and the phone stays dark until someone drags
+    /// Control Centre. The flow's `defer` covers a thrown error, not a kill.
+    private var brightnessBeforeDim: Double? {
+        didSet { DeviceCapabilities.persistBaseline(brightnessBeforeDim) }
+    }
 
     private var overlayWindow: UIWindow?
     private var overlayView: UIView?
@@ -95,6 +102,40 @@ final class DeviceCapabilities: ObservableObject {
         brightnessBeforeDim = nil
         lastNote = "亮度已恢复到 \(Self.fmt(Double(UIScreen.main.brightness)))。"
         return .pass(lastNote ?? "", backend: .host, detail: result.detail)
+    }
+
+    // MARK: - Abandoned dim
+
+    private static let dimBaselineKey = "zhangduo.dim.baseline"
+
+    private static func persistBaseline(_ value: Double?) {
+        let defaults = UserDefaults.standard
+        if let value {
+            defaults.set(value, forKey: dimBaselineKey)
+        } else {
+            defaults.removeObject(forKey: dimBaselineKey)
+        }
+    }
+
+    /// Put the panel back if a previous run dimmed it and never got to restore.
+    ///
+    /// Called at launch, before the console is opened, which is why it is
+    /// static: the baseline lives in UserDefaults rather than in an instance.
+    /// Returns the note it logged, or nil when there was nothing to undo.
+    @discardableResult
+    @MainActor
+    static func recoverAbandonedDim() -> String? {
+        let defaults = UserDefaults.standard
+        guard let stored = defaults.object(forKey: dimBaselineKey) as? Double else {
+            return nil
+        }
+        let target = min(max(stored, 0), 1)
+        UIScreen.main.wantsSoftwareDimming = false
+        UIScreen.main.brightness = CGFloat(target)
+        defaults.removeObject(forKey: dimBaselineKey)
+        let note = "上次运行在压暗后中断，亮度已恢复到 \(fmt(target))。"
+        ictrlLog(note)
+        return note
     }
 
     // MARK: - Keep awake

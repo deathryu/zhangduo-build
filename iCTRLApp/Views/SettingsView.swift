@@ -302,13 +302,13 @@ struct SettingsView: View {
     private var swiptSection: some View {
         Section {
             HStack {
-                Text("Swipt 就绪")
+                Text("Swipt 尚未接入")
                 Spacer()
                 HStack(spacing: 6) {
                     Circle()
                         .fill(readinessItems.allSatisfy(\.ok) ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(readinessItems.allSatisfy(\.ok) ? "就绪" : "未就绪")
+                    Text(readinessItems.allSatisfy(\.ok) ? "前置齐全" : "缺前置")
                         .foregroundColor(.secondary)
                 }
             }
@@ -321,9 +321,9 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Swipt 就绪门控")
+            Text("外部通道前置检查")
         } footer: {
-            Text("四项全绿才是 Swipt 能跑的完整前提。掌舵自己的挂载只要前两项；Swipt 的通道另外还要 Wi-Fi。")
+            Text("这里只检查前置条件，不代表已经接入：掌舵目前没有接入 Swipt，也没有任何 Swipt 功能。前两项是掌舵自己挂载 DDI 就要满足的；后两项只有将来接 Swipt 才用得上。")
         }
     }
 

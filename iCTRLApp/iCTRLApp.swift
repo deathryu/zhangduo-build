@@ -61,7 +61,13 @@ struct iCTRLApp: App {
             }
             // On a fresh install this raises the system prompts; afterwards it
             // only reads them back, and a denial is said once per launch.
-            .task { permission.probe() }
+            .task { @MainActor in
+                permission.probe()
+                // A dim that outlived its process is undone here, before the
+                // console is ever opened: the baseline is in UserDefaults, so
+                // this does not need a DeviceCapabilities instance.
+                DeviceCapabilities.recoverAbandonedDim()
+            }
             .onReceive(permission.$networkData.combineLatest(permission.$localNetwork)) { _ in
                 if !permission.denied.isEmpty { showPermissionAlert = true }
             }
