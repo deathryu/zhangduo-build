@@ -3443,6 +3443,16 @@ class ActionHandler {
         let version = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
         let bg = onMain { UIApplication.shared.backgroundTimeRemaining }
+        // iOS reports ~.greatestFiniteMagnitude while this process is unbounded (foreground,
+        // or holding an unlimited background grant). Scaling that by 10 overflows to +inf,
+        // and JSONEncoder refuses to encode a non-finite double — which failed the entire
+        // reply as -32603 "Internal error". Anything absurd is reported as -1 (unbounded).
+        let bgSeconds: Double = {
+            guard bg.isFinite, bg < 1_000_000 else { return -1 }
+            let scaled = bg * 10
+            guard scaled.isFinite else { return -1 }
+            return scaled.rounded() / 10
+        }()
         let lum = onMain { Double(UIScreen.main.brightness) }
         let idle = onMain { UIApplication.shared.isIdleTimerDisabled }
         let fg = resolveForegroundBundleId() ?? "unknown"
@@ -3450,7 +3460,7 @@ class ActionHandler {
             "version": .string(version + " (" + build + ")"),
             "pid": .int(Int(ProcessInfo.processInfo.processIdentifier)),
             "uptime_s": .int(Int(ProcessInfo.processInfo.systemUptime)),
-            "background_remaining_s": .double(bg.isFinite ? (bg * 10).rounded() / 10 : -1),
+            "background_remaining_s": .double(bgSeconds),
             "brightness": .double((lum * 1000).rounded() / 1000),
             "is_idle_timer_disabled": .bool(idle),
             "foreground_bundle": .string(fg),

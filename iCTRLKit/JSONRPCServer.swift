@@ -1136,11 +1136,32 @@ class JSONRPCServer {
     }
 
     private static func encode(_ response: JSONRPCResponse) -> String {
-        guard let data = try? JSONEncoder().encode(response),
-              let json = String(data: data, encoding: .utf8) else {
-            return #"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#
+        do {
+            let data = try JSONEncoder().encode(response)
+            guard let json = String(data: data, encoding: .utf8) else {
+                return encodeFailure("payload was not valid UTF-8")
+            }
+            return json
+        } catch {
+            return encodeFailure("\(error)")
         }
-        return json
+    }
+
+    /// A bare "Internal error" left the caller guessing which field broke the reply, so the
+    /// message now carries the encoder's own reason. The usual cause is a non-finite double
+    /// (inf / nan), which JSONEncoder refuses to encode.
+    private static func encodeFailure(_ detail: String) -> String {
+        var msg = "Internal error: response encoding failed"
+        if !detail.isEmpty {
+            let cleaned = detail
+                .replacingOccurrences(of: "\\", with: "/")
+                .replacingOccurrences(of: "\"", with: "'")
+                .replacingOccurrences(of: "\n", with: " ")
+            msg += " - " + cleaned
+        } else {
+            msg += " (most likely a non-finite number such as inf or nan in the result)"
+        }
+        return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"" + msg + "\"},\"id\":null}"
     }
 
     /// RPCs that visibly change what's on screen — used to trigger an out-of-

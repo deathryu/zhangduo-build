@@ -383,6 +383,38 @@ struct RPCMethodRegistry {
             params: [],
             returns: "{text, length, has_strings, change_count, note?}"
         ),
+        RPCMethodDef(
+            name: "config.get",
+            description: "Read the runner's persisted config. Alias: config_get. Keys live under the UserDefaults prefix zhangduo.cfg. and survive relaunch, DDI remount and host-app restarts. Anything not explicitly set comes back as its built-in fallback.",
+            params: [],
+            returns: "{brightness_min, brightness_guard, read_settle_ms, action_timeout_ms, home_confirm_retry, home_confirm_delay_ms, ocr_fallback, explicitly_set, note}"
+        ),
+        RPCMethodDef(
+            name: "config.set",
+            description: "Write one or more config keys. Alias: config_set. Accepts {key, value}, a flat map of keys to values, or {reset: true} to put everything back to fallbacks. Type and range are validated per key, and a rejected key is reported with a reason instead of being stored silently.",
+            params: [
+                RPCParamDef(name: "key", type: "string", required: false, description: "Config key. One of: brightness_min (double 0...1, fallback 0), brightness_guard (boolean, fallback false), read_settle_ms (int 0...5000, fallback 0), action_timeout_ms (int 200...30000, fallback 3000), home_confirm_retry (int 0...5, fallback 1), home_confirm_delay_ms (int 50...2000, fallback 250), ocr_fallback (boolean, fallback true)"),
+                RPCParamDef(name: "value", type: "any", required: false, description: "New value for key; the type must match the key"),
+                RPCParamDef(name: "reset", type: "boolean", required: false, description: "true clears every stored key back to its fallback"),
+            ],
+            returns: "{applied, config, rejected?}"
+        ),
+        RPCMethodDef(
+            name: "status",
+            description: "One call that answers whether the runner is healthy and what it is set to. Alias: runner_status. background_remaining_s is -1 when the process is unbounded (no expiry) and counts down once iOS grants a finite background window; at 0 this port stops answering until the host app is opened again. pairing and ddi belong to the host app on 8201 and always report host-side here.",
+            params: [],
+            returns: "{version, pid, uptime_s, background_remaining_s, brightness, is_idle_timer_disabled, foreground_bundle, pairing, ddi, config, note}"
+        ),
+        RPCMethodDef(
+            name: "flow.run",
+            description: "Run several methods in one round-trip. Alias: flow_run. steps takes plain method names or {method, params} objects, and an empty body runs home + page_source. Steps run in order and stop at the first failure unless stop_on_error is false; action_timeout_ms caps the whole batch.",
+            params: [
+                RPCParamDef(name: "steps", type: "array", required: false, description: "Method names or {method, params} objects, e.g. [\"home\", \"page_source\"]"),
+                RPCParamDef(name: "stop_on_error", type: "boolean", required: false, description: "true (default) stops at the first failing step"),
+                RPCParamDef(name: "include_results", type: "boolean", required: false, description: "true includes each step's own result payload"),
+            ],
+            returns: "{steps, ran, all_ok, total_ms, budget_ms, results, failed_at?}"
+        ),
     ]
 
     static func generateJSONSchema() -> [[String: Any]] {
