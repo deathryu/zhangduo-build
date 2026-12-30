@@ -415,6 +415,73 @@ struct RPCMethodRegistry {
             ],
             returns: "{steps, ran, all_ok, total_ms, budget_ms, results, failed_at?}"
         ),
+        RPCMethodDef(
+            name: "gesture",
+            description: "Two-finger gestures and long-press drags. pinch, rotate and two_finger_tap are real multi-touch gestures through XCTest; two fingers tracing independent paths has no public API, so that case is refused rather than faked with two separate single taps. press_drag holds at a point first and only then drags, which is what reordering, dragging files and long-press menus need.",
+            params: [
+                RPCParamDef(name: "type", type: "string", required: true, description: "pinch | rotate | two_finger_tap | press_drag"),
+                RPCParamDef(name: "scale", type: "double", required: false, description: "pinch only, 0.05...20, default 2.0 (>1 zooms in)"),
+                RPCParamDef(name: "angle", type: "double", required: false, description: "rotate only, radians, default 0.785"),
+                RPCParamDef(name: "velocity", type: "double", required: false, description: "pinch/rotate speed, default 1.0"),
+                RPCParamDef(name: "from_x", type: "double", required: false, description: "press_drag start x"),
+                RPCParamDef(name: "from_y", type: "double", required: false, description: "press_drag start y"),
+                RPCParamDef(name: "to_x", type: "double", required: false, description: "press_drag end x"),
+                RPCParamDef(name: "to_y", type: "double", required: false, description: "press_drag end y"),
+                RPCParamDef(name: "hold_ms", type: "int", required: false, description: "press_drag time to hold before moving, default 600"),
+            ],
+            returns: "{gesture, bundle, total_ms, scale?/angle_rad?/from?/to?}"
+        ),
+        RPCMethodDef(
+            name: "cleanup",
+            description: "Put the device back into a known-good state before a timed run: home screen, no Spotlight sheet left open. Call this at the start of any batch you intend to time, otherwise a leftover search sheet silently swallows the first taps.",
+            params: [],
+            returns: "{steps, spotlight_detected, spotlight_cleared, foreground_bundle, home, total_ms}"
+        ),
+        RPCMethodDef(
+            name: "doctor",
+            description: "One read-only health check. Never taps, so it is safe before every batch. Reports the foreground app, whether a query against it answers and how long that took, brightness, keep-awake, the background window left, the config snapshot and any warnings.",
+            params: [],
+            returns: "{version, foreground_bundle, query_ok, probe_ms, brightness, is_idle_timer_disabled, background_remaining_s, config, app_cache_entries, warnings, ok, total_ms}"
+        ),
+        RPCMethodDef(
+            name: "app_cache",
+            description: "A remembered bundle-id to display-name map, so a known app does not need a full resolve_app search every turn. XCUITest cannot export an app icon bitmap, so the identity is what gets cached, not the picture.",
+            params: [
+                RPCParamDef(name: "op", type: "string", required: false, description: "list (default) | set | get | clear"),
+                RPCParamDef(name: "bundle", type: "string", required: false, description: "bundle id for op=set"),
+                RPCParamDef(name: "name", type: "string", required: false, description: "display name for op=set"),
+                RPCParamDef(name: "text", type: "string", required: false, description: "search text for op=get"),
+            ],
+            returns: "{op, count, apps?/hits?/hit?/bundle?/name?/removed?}"
+        ),
+        RPCMethodDef(
+            name: "page_signature",
+            description: "Collapses the foreground hierarchy into a stable hash by blanking every number (frames, addresses, counters) before hashing, then returns the anchors that have an identifier or a label. Two reads of the same screen give the same signature; a state change gives a different one, which is what lets the caller ask 'did anything move' without diffing whole trees.",
+            params: [
+                RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
+                RPCParamDef(name: "max_elements", type: "int", required: false, description: "anchors to return, default 30, max 200"),
+            ],
+            returns: "{signature, bundle, lines, chars, anchors[{type,id,label}], total_ms}"
+        ),
+        RPCMethodDef(
+            name: "page_diff",
+            description: "Compares the current screen against a stored baseline and returns only what appeared and what disappeared, with both signatures. mode=set/reset stores the current page as the new baseline; a plain call diffs; commit=true moves the baseline forward after diffing.",
+            params: [
+                RPCParamDef(name: "mode", type: "string", required: false, description: "diff (default) | set | reset"),
+                RPCParamDef(name: "commit", type: "boolean", required: false, description: "store the current page as baseline after diffing"),
+                RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
+            ],
+            returns: "{changed, added_count, removed_count, added[], removed[], signature_before, signature_after, committed}"
+        ),
+        RPCMethodDef(
+            name: "chat_anchors",
+            description: "Answers the per-turn chat questions from a single read: is the send button there, is a file card on screen, is something running, is there a stop control, is an error showing. Extra words can be added through keywords, separated by |.",
+            params: [
+                RPCParamDef(name: "keywords", type: "string", required: false, description: "extra words to look for, separated by |"),
+                RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
+            ],
+            returns: "{bundle, signature, anchors{send,file_card,running,stop,error,custom?}, hit[], any}"
+        ),
     ]
 
     static func generateJSONSchema() -> [[String: Any]] {

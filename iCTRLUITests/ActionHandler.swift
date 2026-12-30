@@ -1702,6 +1702,20 @@ class ActionHandler {
             return runnerStatus()
         case "flow.run", "flow_run":
             return flowRun(cmd)
+        case "gesture":
+            return gesture(cmd)
+        case "cleanup":
+            return cleanup(cmd)
+        case "doctor":
+            return doctor(cmd)
+        case "app_cache":
+            return appCache(cmd)
+        case "page_signature":
+            return pageSignature(cmd)
+        case "page_diff":
+            return pageDiff(cmd)
+        case "chat_anchors":
+            return chatAnchors(cmd)
         default:
             return (nil, Self.unknownMethodError(method))
         }
@@ -1720,6 +1734,8 @@ class ActionHandler {
         "set_brightness", "get_brightness", "set_idle_timer", "pasteboard_get",
         "config.get", "config_get", "config.set", "config_set",
         "status", "runner_status", "flow.run", "flow_run",
+        "gesture", "cleanup", "doctor", "app_cache",
+        "page_signature", "page_diff", "chat_anchors",
     ]
 
     /// Unknown method → name the closest matches and point at /schema, so a caller
@@ -2995,7 +3011,7 @@ class ActionHandler {
     private func keyboardReturns() -> Bool {
         for i in 0..<4 {
             if keyboardUp() { return true }
-            if i < 3 { usleep(300_000) }
+            if i < 3 { usleep(useconds_t(300_000)) }
         }
         return false
     }
@@ -7994,7 +8010,7 @@ class ActionHandler {
             _ = fastHandler.fastSwipe(fromX: cx, fromY: cy,
                                       toX: min(max(ex, 0), size.width),
                                       toY: min(max(ey, 0), size.height), duration: 0.15)
-            usleep(300_000)
+            usleep(useconds_t(300_000))
             actualSwipes = i
 
             if let (el, m, idx) = buildMatch() { return result(el, match: m, index: idx, swipes: i) }
@@ -9299,5 +9315,365 @@ class ActionHandler {
         let duration = cmd.duration ?? 1.0
         usleep(useconds_t(duration * 1_000_000))
         return (["message": .string("Waited \(duration)s")], nil)
+    }
+
+    // MARK: - P0: two-finger gestures and long-press drag
+
+    /// Gestures XCTest actually exposes. pinch, rotate and a two-finger tap are real
+    /// two-finger gestures; there is no public API for two fingers tracing separate
+    /// paths, so anything beyond these is refused instead of being faked as two taps.
+    private func gesture(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let p = cmd.rawParams ?? [:]
+        let kind = (p["type"]?.stringValue ?? cmd.direction ?? "pinch").lowercased()
+        let bundleId = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
+        let app = XCUIApplication(bundleIdentifier: bundleId)
+        let t0 = nowMonotonic
+
+        switch kind {
+        case "pinch", "zoom":
+            let scale = min(max(p["scale"]?.doubleValue ?? cmd.scale ?? 2.0, 0.05), 20.0)
+            let velocity = p["velocity"]?.doubleValue ?? 1.0
+            app.pinch(withScale: CGFloat(scale), velocity: CGFloat(velocity))
+            return ([
+                "gesture": .string("pinch"),
+                "bundle": .string(bundleId),
+                "scale": .double(scale),
+                "velocity": .double(velocity),
+                "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+                "note": .string("Two-finger pinch. scale > 1 zooms in, scale < 1 zooms out."),
+            ], nil)
+
+        case "rotate":
+            let angle = p["angle"]?.doubleValue ?? 0.7853981633974483
+            let velocity = p["velocity"]?.doubleValue ?? 1.0
+            app.rotate(CGFloat(angle), withVelocity: CGFloat(velocity))
+            return ([
+                "gesture": .string("rotate"),
+                "bundle": .string(bundleId),
+                "angle_rad": .double(angle),
+                "velocity": .double(velocity),
+                "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+            ], nil)
+
+        case "two_finger_tap", "twofinger", "two_finger":
+            app.twoFingerTap()
+            return ([
+                "gesture": .string("two_finger_tap"),
+                "bundle": .string(bundleId),
+                "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+            ], nil)
+
+        case "press_drag", "pressdrag", "long_drag":
+            guard let fx = p["from_x"]?.doubleValue ?? cmd.fromX,
+                  let fy = p["from_y"]?.doubleValue ?? cmd.fromY,
+                  let tx = p["to_x"]?.doubleValue ?? cmd.toX,
+                  let ty = p["to_y"]?.doubleValue ?? cmd.toY else {
+                return (nil, Self.badRequest("gesture type=press_drag needs from_x, from_y, to_x, to_y"))
+            }
+            let hold = max(0.05, (p["hold_ms"]?.doubleValue ?? 600) / 1000.0)
+            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            let start = origin.withOffset(CGVector(dx: fx, dy: fy))
+            let end = origin.withOffset(CGVector(dx: tx, dy: ty))
+            start.press(forDuration: hold, thenDragTo: end)
+            return ([
+                "gesture": .string("press_drag"),
+                "bundle": .string(bundleId),
+                "from": .string("(\(Int(fx)),\(Int(fy)))"),
+                "to": .string("(\(Int(tx)),\(Int(ty)))"),
+                "hold_s": .double(hold),
+                "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+                "note": .string("Hold first, then drag. This is the reorder / long-press-menu / file-drag gesture."),
+            ], nil)
+
+        default:
+            return (nil, Self.badRequest("Unknown gesture type '\(kind)'. Use pinch, rotate, two_finger_tap or press_drag."))
+        }
+    }
+
+    // MARK: - P0: clean slate before a timed run
+
+    /// Home screen, no Spotlight sheet left open, nothing half-typed in search.
+    /// Starting a timed batch from a dirty state was the main source of the
+    /// "it failed for no reason" reports.
+    private func cleanup(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = nowMonotonic
+        var steps: [JSONValue] = []
+        let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+
+        XCUIDevice.shared.press(.home)
+        steps.append(.string("home"))
+        usleep(useconds_t(400_000))
+
+        var spotlight = sb.searchFields.count > 0
+        if spotlight {
+            XCUIDevice.shared.press(.home)
+            usleep(useconds_t(300_000))
+            steps.append(.string("spotlight_dismissed"))
+        }
+        let stillVisible = sb.searchFields.count > 0
+        if stillVisible {
+            steps.append(.string("spotlight_still_visible"))
+        }
+
+        let fg = resolveForegroundBundleId() ?? "unknown"
+        return ([
+            "steps": .array(steps),
+            "spotlight_detected": .bool(spotlight),
+            "spotlight_cleared": .bool(!stillVisible),
+            "foreground_bundle": .string(fg),
+            "home": .bool(fg == "com.apple.springboard" || fg == "unknown"),
+            "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+        ], nil)
+    }
+
+    // MARK: - P0: one-call health check
+
+    /// Read-only: never taps, so it is safe to call before every batch.
+    private func doctor(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = nowMonotonic
+        let fg = resolveForegroundBundleId() ?? "unknown"
+        let bg = onMain { UIApplication.shared.backgroundTimeRemaining }
+        let bgSeconds: Double = (bg.isFinite && bg < 1_000_000) ? ((bg * 10).rounded() / 10) : -1
+        let lum = onMain { Double(UIScreen.main.brightness) }
+        let idle = onMain { UIApplication.shared.isIdleTimerDisabled }
+
+        let probeStart = nowMonotonic
+        let app = XCUIApplication(bundleIdentifier: fg == "unknown" ? "com.apple.springboard" : fg)
+        let exists = app.exists
+        let probeMs = Int(((nowMonotonic - probeStart) * 1000).rounded())
+
+        var warnings: [JSONValue] = []
+        if probeMs > 3000 {
+            warnings.append(.string("query took \(probeMs)ms; the foreground app answers slowly"))
+        }
+        if bgSeconds == 0 {
+            warnings.append(.string("background window is exhausted; iOS may suspend this process at any moment"))
+        }
+        if !exists {
+            warnings.append(.string("foreground bundle '\(fg)' did not answer a query"))
+        }
+
+        let info = Bundle.main.infoDictionary
+        let out: [String: JSONValue] = [
+            "version": .string((info?["CFBundleShortVersionString"] as? String ?? "?") +
+                               " (" + (info?["CFBundleVersion"] as? String ?? "?") + ")"),
+            "foreground_bundle": .string(fg),
+            "query_ok": .bool(exists),
+            "probe_ms": .int(probeMs),
+            "brightness": .double((lum * 1000).rounded() / 1000),
+            "is_idle_timer_disabled": .bool(idle),
+            "background_remaining_s": .double(bgSeconds),
+            "config": .object(configSnapshot()),
+            "app_cache_entries": .int(appCacheLoad().count),
+            "warnings": .array(warnings),
+            "ok": .bool(warnings.isEmpty),
+            "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+        ]
+        return (out, nil)
+    }
+
+    // MARK: - P0: remembered app identities
+
+    private static let appCacheDefaultsKey = "zhangduo.appCache.v1"
+
+    private func appCacheLoad() -> [String: String] {
+        (UserDefaults.standard.dictionary(forKey: Self.appCacheDefaultsKey) as? [String: String]) ?? [:]
+    }
+
+    /// XCUITest cannot export an app's icon bitmap, so what is remembered here is the
+    /// identity — bundle id to display name. That is the part resolve_app otherwise
+    /// has to search the whole app list for.
+    private func appCache(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let p = cmd.rawParams ?? [:]
+        let op = (p["op"]?.stringValue ?? "list").lowercased()
+        var dict = appCacheLoad()
+
+        switch op {
+        case "set", "learn":
+            guard let bundle = p["bundle"]?.stringValue ?? cmd.bundleId, !bundle.isEmpty else {
+                return (nil, Self.badRequest("app_cache op=set needs 'bundle'"))
+            }
+            let name = p["name"]?.stringValue ?? cmd.text ?? bundle
+            dict[bundle] = name
+            UserDefaults.standard.set(dict, forKey: Self.appCacheDefaultsKey)
+            return (["op": .string("set"), "bundle": .string(bundle), "name": .string(name), "count": .int(dict.count)], nil)
+
+        case "get", "lookup":
+            let needle = (p["text"]?.stringValue ?? cmd.text ?? "").lowercased()
+            guard !needle.isEmpty else { return (nil, Self.badRequest("app_cache op=get needs 'text'")) }
+            let hits = dict.filter { $0.key.lowercased().contains(needle) || $0.value.lowercased().contains(needle) }
+            var arr: [JSONValue] = []
+            for (b, n) in hits.sorted(by: { $0.key < $1.key }).prefix(20) {
+                arr.append(.object(["bundle": .string(b), "name": .string(n)]))
+            }
+            return (["op": .string("get"), "hits": .array(arr), "hit": .bool(!hits.isEmpty)], nil)
+
+        case "clear", "reset":
+            let n = dict.count
+            UserDefaults.standard.removeObject(forKey: Self.appCacheDefaultsKey)
+            return (["op": .string("clear"), "removed": .int(n)], nil)
+
+        default:
+            var arr: [JSONValue] = []
+            for (b, n) in dict.sorted(by: { $0.key < $1.key }).prefix(50) {
+                arr.append(.object(["bundle": .string(b), "name": .string(n)]))
+            }
+            return (["op": .string("list"), "count": .int(dict.count), "apps": .array(arr)], nil)
+        }
+    }
+
+    // MARK: - P1: page signature, local diff, chat anchors
+
+    /// One read of the hierarchy, with every number blanked out. Frames, addresses and
+    /// counters change on every read, so stripping them is what makes two reads of the
+    /// same screen comparable at all.
+    private func pageText(_ bundleId: String) -> String {
+        let app = XCUIApplication(bundleIdentifier: bundleId)
+        let raw = app.debugDescription
+        guard let re = try? NSRegularExpression(pattern: "[0-9]+(\\.[0-9]+)?", options: []) else {
+            return raw
+        }
+        return re.stringByReplacingMatches(in: raw, options: [],
+                                           range: NSRange(raw.startIndex..<raw.endIndex, in: raw),
+                                           withTemplate: "#")
+    }
+
+    private func pageHash(_ s: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for b in s.utf8 {
+            hash ^= UInt64(b)
+            hash = hash &* 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    private func pageSignature(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = nowMonotonic
+        let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
+        let norm = pageText(bundle)
+        let lines = norm.split(separator: "\n")
+        let limit = min(max(cmd.maxElements ?? 30, 1), 200)
+
+        var anchors: [JSONValue] = []
+        for line in lines {
+            if anchors.count >= limit { break }
+            let t = String(line).trimmingCharacters(in: .whitespaces)
+            guard t.contains("identifier:") || t.contains("label:") else { continue }
+            var ident = ""
+            var label = ""
+            if let r = t.range(of: "identifier: '") {
+                let rest = t[r.upperBound...]
+                if let end = rest.firstIndex(of: "'") { ident = String(rest[..<end]) }
+            }
+            if let r = t.range(of: "label: '") {
+                let rest = t[r.upperBound...]
+                if let end = rest.firstIndex(of: "'") { label = String(rest[..<end]) }
+            }
+            if ident.isEmpty && label.isEmpty { continue }
+            anchors.append(.object([
+                "type": .string(String(t.split(separator: " ").first ?? "")),
+                "id": .string(String(ident.prefix(80))),
+                "label": .string(String(label.prefix(80))),
+            ]))
+        }
+
+        return ([
+            "signature": .string(pageHash(norm)),
+            "bundle": .string(bundle),
+            "lines": .int(lines.count),
+            "chars": .int(norm.count),
+            "anchors": .array(anchors),
+            "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+        ], nil)
+    }
+
+    private static let pageBaselinePrefix = "zhangduo.pageBaseline."
+
+    private func pageDiff(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let p = cmd.rawParams ?? [:]
+        let mode = (p["mode"]?.stringValue ?? "diff").lowercased()
+        let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
+        let norm = pageText(bundle)
+        let key = Self.pageBaselinePrefix + bundle
+        let defaults = UserDefaults.standard
+
+        if mode == "set" || mode == "reset" {
+            defaults.set(norm, forKey: key)
+            return (["mode": .string(mode), "bundle": .string(bundle),
+                     "signature": .string(pageHash(norm)),
+                     "lines": .int(norm.split(separator: "\n").count)], nil)
+        }
+
+        guard let base = defaults.string(forKey: key) else {
+            defaults.set(norm, forKey: key)
+            return (["mode": .string("baseline_created"), "bundle": .string(bundle),
+                     "signature": .string(pageHash(norm)),
+                     "changed": .bool(true),
+                     "note": .string("No baseline existed, so this read became the baseline. Call again for a real diff.")], nil)
+        }
+
+        let old = Set(base.split(separator: "\n").map(String.init))
+        let new = Set(norm.split(separator: "\n").map(String.init))
+        let added = new.subtracting(old)
+        let removed = old.subtracting(new)
+
+        var addArr: [JSONValue] = []
+        for l in added.sorted().prefix(20) { addArr.append(.string(String(l.prefix(160)))) }
+        var remArr: [JSONValue] = []
+        for l in removed.sorted().prefix(20) { remArr.append(.string(String(l.prefix(160)))) }
+
+        let commit = p["commit"]?.boolValue == true
+        if commit { defaults.set(norm, forKey: key) }
+
+        return ([
+            "changed": .bool(!added.isEmpty || !removed.isEmpty),
+            "added_count": .int(added.count),
+            "removed_count": .int(removed.count),
+            "added": .array(addArr),
+            "removed": .array(remArr),
+            "signature_before": .string(pageHash(base)),
+            "signature_after": .string(pageHash(norm)),
+            "committed": .bool(commit),
+        ], nil)
+    }
+
+    /// The three questions the chat flow asks every turn: is send there, is a file card
+    /// on screen, is something running. Answered from the same single read.
+    private func chatAnchors(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let p = cmd.rawParams ?? [:]
+        let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
+        let norm = pageText(bundle)
+        let lower = norm.lowercased()
+
+        var groups: [(String, [String])] = [
+            ("send", ["\u{53d1}\u{9001}", "send"]),
+            ("file_card", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"]),
+            ("running", ["\u{8fd0}\u{884c}\u{4e2d}", "\u{6267}\u{884c}\u{4e2d}", "running", "\u{8fdb}\u{5ea6}", "progress"]),
+            ("stop", ["\u{505c}\u{6b62}", "\u{53d6}\u{6d88}", "stop", "cancel"]),
+            ("error", ["\u{5931}\u{8d25}", "\u{9519}\u{8bef}", "error", "failed"]),
+        ]
+
+        if let custom = p["keywords"]?.stringValue ?? cmd.text {
+            let extra = custom.split(separator: "|")
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty }
+            if !extra.isEmpty { groups.append(("custom", extra)) }
+        }
+
+        var found: [String: JSONValue] = [:]
+        var hitNames: [JSONValue] = []
+        for (name, words) in groups {
+            let hit = words.contains { lower.contains($0) }
+            found[name] = .bool(hit)
+            if hit { hitNames.append(.string(name)) }
+        }
+
+        return ([
+            "bundle": .string(bundle),
+            "signature": .string(pageHash(norm)),
+            "anchors": .object(found),
+            "hit": .array(hitNames),
+            "any": .bool(!hitNames.isEmpty),
+        ], nil)
     }
 }
