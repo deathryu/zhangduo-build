@@ -9813,6 +9813,13 @@ class ActionHandler {
     /// row are short: "发送", "Stop", "报告.pdf".
     private static let maxAnchorLabel = 40
 
+    /// Nodes that can hold the caret. Their position is what locates the input
+    /// row: with the keyboard up that row moves to the middle of the screen, so
+    /// a band measured from the screen bottom loses it.
+    private static let textEntryTypes: Set<String> = [
+        "TextField", "SecureTextField", "TextView", "SearchField",
+    ]
+
     private static let textNodeTypes: Set<String> = [
         "StaticText", "TextView", "TextField", "SecureTextField", "SearchField",
     ]
@@ -9911,19 +9918,52 @@ class ActionHandler {
         let read = pageRead(bundle, fresh: fresh)
         let nodes = Self.parseRenderedNodes(read.rawLines)
 
+        // Node frames live in the page's scroll-content space: a chat transcript
+        // reports y up to 10000 on an 874pt screen, so taking the bottom of the
+        // page from the tree put the band at y 8493 and the input row could never
+        // be in it. The screen size comes from pointSize, which reads the true
+        // device geometry and refuses the runner's 320x480 compatibility size.
+        let screen = pointSize
+        let screenH = Double(screen.height) > 0 ? Double(screen.height) : 812
+        let screenW = Double(screen.width) > 0 ? Double(screen.width) : 390
+        // Off-screen nodes are not on the page anyone can see: scrolled-away
+        // rows and the keyboard report their own coordinate spaces.
+        func onScreen(_ n: RenderedNode) -> Bool {
+            n.h > 0 && n.y < screenH - 1 && n.bottom > 1 && n.x < screenW
+        }
+
         // Icons and app/window roots are chrome, not page content.
         let skippedTypes: Set<String> = ["Icon", "Application", "Window", "StatusBar"]
         var controls: [RenderedNode] = []
         var texts: [RenderedNode] = []
         var skipped = 0
-        var screenBottom = 0.0
         for n in nodes {
-            if n.bottom > screenBottom { screenBottom = n.bottom }
             if skippedTypes.contains(n.type) { skipped += 1; continue }
             if Self.textNodeTypes.contains(n.type) { texts.append(n) } else { controls.append(n) }
         }
-        let bandTop = screenBottom - band
-        func inBand(_ n: RenderedNode) -> Bool { n.h > 0 && n.bottom > bandTop }
+
+        // The input row is located by the field it contains, not by the screen edge.
+        // Keyboard down, that field sits at y ~805 on an 874pt screen; keyboard up,
+        // the same row moves to y ~400, so a band pinned to the screen bottom loses
+        // it. It has to be the LOWEST entry row: our own chat messages are TextViews
+        // too, and anchoring on one of those would drop the band back over the
+        // conversation. The band ends 60pt under that row, which also keeps the
+        // keyboard's own send-labelled key (y 0...290 in keyboard space) out of it.
+        let entryCandidates = nodes.filter { Self.textEntryTypes.contains($0.type) && onScreen($0) }
+        let entryBottom = entryCandidates.map({ $0.bottom }).max() ?? 0
+        let entryTop = entryCandidates.filter { $0.bottom >= entryBottom - 8 }
+            .map({ $0.y }).min() ?? 0
+        var bandTop = screenH - band
+        var bandBottom = screenH
+        var bandAnchor = "screen_bottom"
+        if !entryCandidates.isEmpty {
+            bandTop = min(bandTop, max(0, entryTop - 52))
+            bandBottom = min(screenH, entryBottom + 60)
+            bandAnchor = "input_field"
+        }
+        func inBand(_ n: RenderedNode) -> Bool {
+            onScreen(n) && n.bottom > bandTop && n.y < bandBottom
+        }
         let controlsInBand = controls.filter(inBand)
         let textsInBand = texts.filter(inBand)
 
@@ -9961,8 +10001,9 @@ class ActionHandler {
         for (key, words, banded, wantTexts) in groups {
             let pool: [RenderedNode] = wantTexts ? (banded ? textsInBand : texts)
                                                  : (banded ? controlsInBand : controls)
+            let visible = pool.filter(onScreen)
             record(key,
-                   pool.filter {
+                   visible.filter {
                        $0.label.count <= Self.maxAnchorLabel
                            && Self.wordHit($0.label + " " + $0.value + " " + $0.id, words)
                    },
@@ -9974,7 +10015,7 @@ class ActionHandler {
                 .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
                 .filter { !$0.isEmpty }
             if !extra.isEmpty {
-                let controlHits = controls.filter {
+                let controlHits = controls.filter(onScreen).filter {
                     $0.label.count <= Self.maxAnchorLabel
                         && Self.wordHit($0.label + " " + $0.value + " " + $0.id, extra)
                 }
@@ -9987,6 +10028,19 @@ class ActionHandler {
         }
 
         let any = !hitNames.isEmpty
+        // What the input row actually holds, left to right, so a send or mic that
+        // did not light up can be fixed by naming the real label instead of the
+        // label we guessed at.
+        var inputRow: [JSONValue] = []
+        for n in controlsInBand.sorted(by: { $0.x < $1.x }).prefix(8) {
+            inputRow.append(.object([
+                "type": .string(n.type),
+                "label": .string(String(n.label.prefix(40))),
+                "id": .string(String(n.id.prefix(40))),
+                "at": .string(n.at),
+                "size": .string("\(Int(n.w))x\(Int(n.h))"),
+            ]))
+        }
         var out: [String: JSONValue] = [
             "bundle": .string(bundle),
             "signature": .string(pageHash(read.text)),
@@ -9998,7 +10052,11 @@ class ActionHandler {
             "controls_in_band": .int(controlsInBand.count),
             "nodes_skipped": .int(skipped),
             "band": .int(Int(band)),
-            "screen_bottom": .int(Int(screenBottom)),
+            "screen_h": .int(Int(screenH)),
+            "band_top": .int(Int(bandTop)),
+            "band_bottom": .int(Int(bandBottom)),
+            "band_anchor": .string(bandAnchor),
+            "input_row": .array(inputRow),
             "snapshot_ms": .int(Int(read.snapshotMs.rounded())),
             "cached": .bool(read.cached),
             "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),

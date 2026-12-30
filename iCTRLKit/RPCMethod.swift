@@ -478,14 +478,14 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "chat_anchors",
-            description: "Answers the per-turn chat questions from a single read, scoped by zone: send button, mic, stop, running, error, file card. Anchors that belong to the input row are read from the bottom band of the screen (band, default 160pt) and from controls only, so conversation text can never be the evidence; file_card is screen-wide but still controls-only, and file_card_text reports text that merely mentions a file. A label longer than 40 characters is never evidence, because a chat bubble carries its whole message as one label and our own conversation names these very words. Each answer carries the elements it came from, and an all-false answer carries the page lines it was based on.",
+            description: "Answers the per-turn chat questions from a single read, scoped by zone: send button, mic, stop, running, error, file card. Anchors that belong to the input row are read from controls only, inside a band located by the lowest text field on screen (which follows the row when the keyboard lifts it to mid-screen) and padded 52pt above it, so conversation text can never be the evidence; band is only the fallback height when no text field is visible; file_card is screen-wide but still controls-only, and file_card_text reports text that merely mentions a file. A label longer than 40 characters is never evidence, because a chat bubble carries its whole message as one label and our own conversation names these very words. Each answer carries the elements it came from, and an all-false answer carries the page lines it was based on.",
             params: [
                 RPCParamDef(name: "keywords", type: "string", required: false, description: "extra words to look for, separated by |"),
                 RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
-                RPCParamDef(name: "band", type: "double", required: false, description: "height in points of the bottom input zone, default 160, 40...400"),
+                RPCParamDef(name: "band", type: "double", required: false, description: "height in points of the bottom input zone, used only when no text field is found on screen; default 160, 40...400"),
                 RPCParamDef(name: "fresh", type: "boolean", required: false, description: "skip the 700ms read cache and take a new snapshot"),
             ],
-            returns: "{bundle, signature, anchors{send,mic,stop,running,error,file_card,file_card_text,custom?}, hit[], any, evidence{key:[{type,label,id,at,zone}]}, controls, controls_in_band, nodes_skipped, band, screen_bottom, snapshot_ms, cached, total_ms, sample?}"
+            returns: "{bundle, signature, anchors{send,mic,stop,running,error,file_card,file_card_text,custom?}, hit[], any, evidence{key:[{type,label,id,at,zone}]}, controls, controls_in_band, nodes_skipped, band, screen_h, band_top, band_bottom, band_anchor, input_row[{type,label,id,at,size}], snapshot_ms, cached, total_ms, sample?}"
         ),
     ]
 
