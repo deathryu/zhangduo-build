@@ -178,6 +178,13 @@ Built for a conversation screen, where the tree is deep and most of it is chrome
 - A bundled script `chat_digest` does the same in one call: `script.run{name:"chat_digest"}`.
 - Both are read-only. Use them before `page_source` on a chat screen: they cost a fraction of the tree and return what you actually wanted.
 
+## After installing a build
+
+- **One command, one verdict**: `script.run{name:"acceptance"}` runs a fixed read-only sweep and returns JSON: `verdict` (`pass`/`fail`), `passed`/`failed`, `failed_checks`, per-check `ms`, plus `runner` version and `foreground` bundle.
+- It checks: `status` (server alive, version), `device_info` (point/pixel/scale agree), `page_signature{fresh}` (tree read on the slow lane), `wait` (action lane not blocked by a read), `app_recent`, `doctor` (AX query + cache), `stream{count:1, scale:0.1}` (zero-token probe), and the script surface count.
+- Add `args:{chat:true}` to include `chat_anchors` + `chat_messages` — only meaningful with a chat screen in front. `args:{stream:false}` skips the frame probe.
+- It deliberately does **not** tap, swipe or scroll: the device stays on the page you left. Script-lane wedging and `max_calls` trips cannot be self-tested (`script.run` is invisible to scripts) - check those with the caller's own loop.
+
 ## Change detection
 
 - `page_signature` hashes the hierarchy with every number blanked, so a ticking counter or a clock does not read as a change. ~0.2s once cached.

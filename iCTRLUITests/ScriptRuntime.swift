@@ -68,6 +68,169 @@ enum ZhangduoScriptStore {
           return { state: state, anchors: a };
         }
         """,
+        "acceptance": """
+        // @version 1.0.0
+        // acceptance: 一条命令跑完发版验收，输出 pass/fail 和每一项耗时。
+        // 只读：不点击、不滚动、不改配置，跑完设备停在原页面。
+        // 用法: script.run{name:"acceptance"}；要看聊天页加 args:{chat:true}。
+        function run(zd, args) {
+          var a = args || {};
+          var t0 = Date.now();
+          var checks = [];
+          var surface = 0;
+          var st = null;
+
+          function push(name, ok, ms, detail) {
+            checks.push({ name: name, ok: !!ok, ms: ms, detail: detail || {} });
+          }
+
+          function probe(name, fn) {
+            var s = Date.now();
+            var r;
+            try {
+              r = fn();
+            } catch (e) {
+              push(name, false, Date.now() - s, { error: String((e && e.message) || e) });
+              return null;
+            }
+            var ms = Date.now() - s;
+            push(name, !!(r && r.ok), ms, (r && r.detail) || {});
+            return r;
+          }
+
+          // 1. 服务活着、版本对得上
+          st = probe("status", function () {
+            var x = zd.status({});
+            return { ok: !!x && !!x.version, detail: {
+              version: x && x.version,
+              foreground: x && x.foreground_bundle,
+              uptime_s: x && x.uptime_s,
+              background_remaining_s: x && x.background_remaining_s
+            } };
+          });
+
+          // 2. 坐标空间：点击用点、截图用像素，两者必须按 scale 对齐
+          probe("device_info", function () {
+            var d = zd.device_info({});
+            var pointsOk = !!(d && d.point_width > 0 && d.point_height > 0);
+            var pixelOk = !!(d && d.pixel_width > 0 && d.pixel_height > 0);
+            var scaleOk = !!(d && d.scale > 0 && Math.abs(d.pixel_width / d.point_width - d.scale) < 0.2);
+            return { ok: !!(pointsOk && pixelOk && scaleOk), detail: {
+              point: d ? d.point_width + "x" + d.point_height : "?",
+              pixel: d ? d.pixel_width + "x" + d.pixel_height : "?",
+              scale: d && d.scale,
+              runner: d && d.server_version
+            } };
+          });
+
+          // 3. 树读：慢读通道要能出签名，这是找元素的地基
+          probe("page_signature", function () {
+            var x = zd.page_signature({ fresh: true, max_elements: 30 });
+            return { ok: !!(x && x.signature && x.nodes > 0), detail: {
+              signature: x && x.signature,
+              nodes: x && x.nodes,
+              chars: x && x.chars,
+              snapshot_ms: x && x.snapshot_ms,
+              walk_ms: x && x.walk_ms
+            } };
+          });
+
+          // 4. 动作通道：一次 wait 能落地，说明动作队列没被长读堵死
+          probe("action_lane", function () {
+            var w = zd.wait({ duration: 0.2 });
+            return { ok: !!w, detail: { message: w && w.message } };
+          });
+
+          // 5. 应用枚举（app_cache 的真实调用方）
+          probe("app_recent", function () {
+            var x = zd.app_recent({ limit: 3 });
+            return { ok: !!(x && typeof x.count === "number"), detail: {
+              count: x && x.count,
+              foreground: x && x.foreground_bundle
+            } };
+          });
+
+          // 6. 健康检查：AX 查询、缓存条数、探针耗时
+          probe("doctor", function () {
+            var d = zd.doctor({});
+            return { ok: !!(d && d.version && d.query_ok !== false), detail: {
+              query_ok: d && d.query_ok,
+              probe_ms: d && d.probe_ms,
+              app_cache_entries: d && d.app_cache_entries,
+              foreground: d && d.foreground_bundle
+            } };
+          });
+
+          // 7. 零 token 探针：只读数量与签名，帧数据用完就丢，不进返回值
+          if (a.stream !== false) {
+            probe("stream_probe", function () {
+              var x = zd.stream({ fps: 0.2, count: 1, quality: 0.1, scale: 0.1, changed_only: true });
+              var f = (x && x.frames && x.frames[0]) || {};
+              return { ok: !!(x && x.count >= 1 && f.signature), detail: {
+                count: x && x.count,
+                skipped_unchanged: x && x.skipped_unchanged,
+                bytes: f.bytes,
+                signature: f.signature,
+                at_ms: f.at_ms
+              } };
+            });
+          }
+
+          // 8. 聊天页三件套（默认不跑：要聊天界面在前台才有意义）
+          if (a.chat === true) {
+            probe("chat_anchors", function () {
+              var c = zd.chat_anchors({});
+              var an = (c && c.anchors && c.anchors[0]) || {};
+              return { ok: !!(c && c.bundle), detail: {
+                bundle: c && c.bundle,
+                mic: an.mic,
+                send: an.send,
+                running: an.running
+              } };
+            });
+            probe("chat_messages", function () {
+              var m = zd.chat_messages({ last: 3 });
+              return { ok: !!(m && m.messages), detail: {
+                count: (m && m.messages) ? m.messages.length : 0,
+                scanned: m && m.scanned
+              } };
+            });
+          }
+
+          // 9. 白名单没被改空：zd 上摸得到的方法数
+          probe("script_surface", function () {
+            var n = 0;
+            for (var k in zd) {
+              if (k !== "log") { n += 1; }
+            }
+            surface = n;
+            return { ok: n >= 45, detail: { callable: n } };
+          });
+
+          var passed = 0;
+          var failed = 0;
+          var bad = [];
+          for (var i = 0; i < checks.length; i++) {
+            if (checks[i].ok) { passed += 1; } else { failed += 1; bad.push(checks[i].name); }
+          }
+          return {
+            verdict: failed === 0 ? "pass" : "fail",
+            passed: passed,
+            failed: failed,
+            failed_checks: bad,
+            total_ms: Date.now() - t0,
+            runner: (st && st.detail && st.detail.version) || "?",
+            foreground: (st && st.detail && st.detail.foreground) || "?",
+            callable: surface,
+            checks: checks,
+            not_covered: [
+              "tap / swipe / scroll_until_stable 有意不跑：会移动设备当前页面",
+              "script 队列 wedged 与 max_calls 熔断无法自测：script.run 对脚本本身不可见",
+              "加密信封与配对不在脚本层，由客户端侧验证"
+            ]
+          };
+        }
+        """,
     ]
 
     static var runs = 0

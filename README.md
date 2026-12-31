@@ -174,9 +174,6 @@ three-app limit, installing StikDebug *or* the iCTRL app is enough.
   at all. One key per device works over USB, the LAN and nearby.
 
 **Also included:**
-- a browser control page (`GET /remote`)
-  that also works from another phone: full screen, a floating quick-control ball,
-  and Add to Home Screen for a view with no browser bars;
 - `home`, `lock`, `unlock`;
 - iOS 16 and later.
 
@@ -651,8 +648,8 @@ Notable behaviour:
   and tap replies carry `touch` (aimed and injected points).
   `config{touch_space}` other than `auto` is for diagnosis on a device.
 
-`GET /`, `GET /remote` (browser control page),
-`GET /logs`, and `GET /logs/history?date=` expose docs, a UI and redacted logs.
+`GET /` and `GET /docs` serve the reference pages,
+`GET /logs` and `GET /logs/history?date=` expose redacted logs.
 `GET /whoami` (unauthenticated, same-origin only) returns the device id and versions, and
 every response carries the id in an `X-ICTRL-Device` header, so clients can keep
 one key per device.
@@ -768,7 +765,7 @@ Makefile         build + sign + package
 - The **runner** must be running — the host app alone does nothing.
 - **Nearby discovery** over AWDL needs macOS on the client side and Wi-Fi
   switched on at both ends. Endpoints that need no key (`/schema`, `/skill`,
-  `/remote`, `/whoami`, `/pair`) answer over it too, and the screen stream is
+  `/whoami`, `/pair`) answer over it too, and the screen stream is
   not encrypted on any channel.
 - Uses several private XCTest / `LSApplicationWorkspace` APIs — **not** App Store
   safe; intended for automation on your own devices.
