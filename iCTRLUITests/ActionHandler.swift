@@ -1818,6 +1818,8 @@ class ActionHandler {
             return scriptReload()
         case "script.run", "script_run":
             return scriptRun(cmd)
+        case "script.stats", "script_stats":
+            return scriptStats(cmd)
         default:
             return (nil, Self.unknownMethodError(method))
         }
@@ -1844,7 +1846,7 @@ class ActionHandler {
         "chat_messages", "chat_transcript", "wait_change", "wait_for_change",
         "script.list", "script_list", "script.save", "script_save",
         "script.delete", "script_delete", "script.reload", "script_reload",
-        "script.run", "script_run",
+        "script.run", "script_run", "script.stats", "script_stats",
         "scroll_until_stable", "scroll_until",
     ]
 

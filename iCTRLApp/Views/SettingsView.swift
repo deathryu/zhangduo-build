@@ -127,6 +127,21 @@ struct SettingsView: View {
                 }
             }
 
+            Section {
+                NavigationLink {
+                    ManualView()
+                        .environmentObject(appState)
+                } label: {
+                    Label("使用说明", systemImage: "book")
+                }
+                NavigationLink {
+                    ScriptsView()
+                        .environmentObject(appState)
+                } label: {
+                    Label("脚本清单", systemImage: "scroll")
+                }
+            }
+
             loopbackSection
 
             swiptSection

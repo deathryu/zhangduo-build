@@ -34,6 +34,15 @@ struct MainView: View {
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
+                    // 说明书就在设备上，不用去电脑上翻仓库。
+                    NavigationLink {
+                        ManualView()
+                            .environmentObject(appState)
+                    } label: {
+                        Image(systemName: "book")
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
                     NavigationLink {
                         SettingsView()
                             .environmentObject(appState)
@@ -70,8 +79,17 @@ struct ServerControlView: View {
                     EndpointRow(label: "Schema", path: "/schema", address: appState.serverAddress)
                     EndpointRow(label: "Auth", path: "/auth", address: appState.serverAddress)
                     EndpointRow(label: "RPC", path: "/rpc", address: appState.serverAddress)
+                    EndpointRow(label: "Manual", path: "/manual", address: appState.serverAddress)
                 }
                 .padding(.top, 4)
+
+                NavigationLink {
+                    ScriptsView()
+                        .environmentObject(appState)
+                } label: {
+                    Label("脚本清单", systemImage: "scroll")
+                        .font(.subheadline)
+                }
 
                 Button {
                     withAnimation { appState.stopServer() }

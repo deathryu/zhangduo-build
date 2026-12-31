@@ -40,6 +40,10 @@ enum ManualZh {
             "改配置：亮度下限、动作超时、quick_token、client_name 等，一次可传多个键。",
             "协议与认证",
             #"{"jsonrpc":"2.0","id":1,"method":"config.set","params":{"key":"quick_token","value":"ma2026qd"}}"#),
+        "device_info": Entry(
+            "设备与坐标空间：屏幕点数、缩放比、前台 App、服务端能力清单。任何要算坐标的动作之前先调它。",
+            "协议与认证",
+            #"{"jsonrpc":"2.0","id":1,"method":"device_info","params":{}}"#),
         "stream_ticket": Entry(
             "领一张一次性、约 60 秒的票，用于取 /logs* 的原始字节（那些是浏览器直连的 GET）。",
             "协议与认证"),

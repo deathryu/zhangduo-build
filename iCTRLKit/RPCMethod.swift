@@ -391,6 +391,14 @@ struct RPCMethodRegistry {
             returns: "{ok, name, source:inline|local|bundled, version?, sha256, run, calls, logs[], result, total_ms, budget_ms}; on failure {ok:false, error, last_method, calls, logs[], hint}"
         ),
         RPCMethodDef(
+            name: "script.stats",
+            description: "Per-route timing for scripts: how fast each declared route actually is on this device. Keyed by (script, route) because the same script's fast and ai routes are meant to differ by design; averaging across them would hide exactly the number you need to pick a default. p95 over the last 50 runs answers 'will this usually be quick' better than avg, which one stall skews. Fed by script.run, so it only knows what has actually run; empty until then.",
+            params: [
+                RPCParamDef(name: "name", type: "string", required: false, description: "only this script's rows; omit for every script that has run"),
+            ],
+            returns: "{stats:[{name, route, runs, ok, fail, avg_ms, p95_ms, last_ms}], count, fields, note} - p95 falls back to the slowest seen when there are fewer than 5 samples"
+        ),
+        RPCMethodDef(
             name: "config.get",
             description: "Read the runner's persisted config. Alias: config_get. Keys live under the UserDefaults prefix zhangduo.cfg. and survive relaunch, DDI remount and host-app restarts. Anything not explicitly set comes back as its built-in fallback.",
             params: [],

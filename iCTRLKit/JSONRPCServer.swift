@@ -31,6 +31,11 @@ class JSONRPCServer {
     private(set) var isRunning = false
 
     var onRPCRequest: ((String, [String: JSONValue]?, @escaping ([String: JSONValue]?, JSONRPCError?) -> Void) -> Void)?
+
+    /// Feeds `GET /scripts`: the App's Scripts page reads it over loopback.
+    /// Kept as a closure like the logs hooks so iCTRLKit stays free of the script
+    /// store (which only exists in the runner target).
+    var onScriptsRequest: (() -> [[String: Any]]?)?
     var onStateChange: ((Bool) -> Void)?
 
     /// Returns redacted log text for the (auth-required) GET /logs endpoint.
@@ -581,6 +586,16 @@ class JSONRPCServer {
         // a Shortcut cannot call INTO the app — but nothing blocks HTTP, and the
         // runner is a normal sideloaded app. This is the entry that survives
         // every install method.
+        case ("GET", "/scripts"):
+            // Loopback only, like /quick: this is the App's own data source, and
+            // script names plus @intent notes are the user's private notes.
+            guard isLoopback(connection) else {
+                sendHTTPResponse(connection: connection, status: 403,
+                                 contentType: "application/json; charset=utf-8",
+                                 body: "{\"ok\":false,\"error\":\"loopback_only\"}", cors: false)
+                return
+            }
+            handleScripts(connection: connection)
         case ("GET", "/manual"), ("GET", "/manual.md"):
             handleManual(query: query, connection: connection)
         
@@ -1267,6 +1282,24 @@ class JSONRPCServer {
     ///
     /// `?format=md|html|json` and `?section=<slug>` / `?method=<name>` keep an
     /// AI from having to pull the entire manual to answer one question.
+    /// `GET /scripts` — the Scripts page data: what is installed, which routes
+    /// each script declares, and how fast each route has actually been.
+    private func handleScripts(connection: NWConnection) {
+        guard let rows = onScriptsRequest?() else {
+            sendHTTPResponse(connection: connection, status: 503,
+                             contentType: "application/json; charset=utf-8",
+                             body: "{\"ok\":false,\"error\":\"runner_not_ready\"}", cors: false)
+            return
+        }
+        let body: [String: Any] = ["ok": true, "scripts": rows, "count": rows.count]
+        let data = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]))
+            ?? Data("{}".utf8)
+        sendHTTPResponse(connection: connection, status: 200,
+                         headers: ["Cache-Control": "no-store"],
+                         contentType: "application/json; charset=utf-8",
+                         body: String(data: data, encoding: .utf8) ?? "{}", cors: false)
+    }
+
     private func handleManual(query: String, connection: NWConnection) {
         var q: [String: String] = [:]
         for pair in query.split(separator: "&") {

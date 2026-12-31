@@ -1021,6 +1021,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // element. Belongs here precisely because you want to run it WHILE the
         // UI channel is wedged, to find out what the snapshot API supports.
         "snapshot_api",
+        // Pure table reads: no snapshot, no state. They belong on this lane for
+        // the same reason as `snapshot_api` — you want to read the manual or the
+        // script timings *while* the UI channel is wedged.
+        "help", "script.stats", "script_stats",
     ]
 
     /// Read-only methods that spend whole seconds inside XCUITest: a full-tree
@@ -1499,6 +1503,39 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 }
             }
         }
+        // Scripts page data source. Built from the same store script.list reads,
+        // so the App can never show a script the runner would not run.
+        srv.onScriptsRequest = {
+            var rows: [[String: Any]] = []
+            var names: [(String, String)] = ZhangduoScriptStore.savedNames().map { ($0, "local") }
+            for name in ZhangduoScriptStore.builtin.keys.sorted() { names.append((name, "bundled")) }
+            let stats = ZhangduoScriptStore.statsRows()
+            for (name, source) in names {
+                let code = (try? String(contentsOf: ZhangduoScriptStore.path(name), encoding: .utf8))
+                    ?? ZhangduoScriptStore.builtin[name] ?? ""
+                guard !code.isEmpty else { continue }
+                let meta = ZhangduoScriptStore.meta(code)
+                var row: [String: Any] = [
+                    "name": name,
+                    "source": source,
+                    "routes": meta.routes.isEmpty ? ["default"] : meta.routes,
+                    "bytes": code.utf8.count,
+                    "sha256": ZhangduoScriptStore.shortSHA(code),
+                ]
+                if let v = meta.version { row["version"] = v }
+                if let intent = meta.intent { row["intent"] = intent }
+                if let fast = meta.fast { row["fast_note"] = fast }
+                if !meta.requires.isEmpty { row["requires"] = meta.requires }
+                row["stats"] = stats.filter { $0.name == name }.map { r in
+                    ["route": r.route, "runs": r.runs, "ok": r.ok, "fail": r.fail,
+                     "avg_ms": (r.avgMs * 10).rounded() / 10,
+                     "p95_ms": (r.p95Ms * 10).rounded() / 10]
+                }
+                rows.append(row)
+            }
+            return rows
+        }
+
         srv.onLogsRequest = {
             let logs = Self.logBuffer.dumpRedacted()
             let timing = Self.logBuffer.timingSummary()
