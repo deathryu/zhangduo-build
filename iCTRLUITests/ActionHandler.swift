@@ -3391,6 +3391,11 @@ class ActionHandler {
         "home_confirm_retry": ConfigSpec(kind: "int", min: 0, max: 5, fallback: .int(1)),
         "home_confirm_delay_ms": ConfigSpec(kind: "int", min: 50, max: 2000, fallback: .int(250)),
         "ocr_fallback": ConfigSpec(kind: "bool", min: nil, max: nil, fallback: .bool(true)),
+        // Strings: the ASCII passphrase GET /quick accepts for its one
+        // side-effecting action, and a free-form label naming this install
+        // (LC vs a plain sideload) so logs and /whoami say which one answered.
+        "quick_token": ConfigSpec(kind: "str", min: nil, max: nil, fallback: .string("")),
+        "client_name": ConfigSpec(kind: "str", min: nil, max: nil, fallback: .string("")),
     ]
 
     private static let configKeyPrefix = "zhangduo.cfg."
@@ -3402,6 +3407,7 @@ class ActionHandler {
         switch spec.kind {
         case "bool": return .bool(d.bool(forKey: configKeyPrefix + key))
         case "int": return .int(d.integer(forKey: configKeyPrefix + key))
+        case "str": return .string(d.string(forKey: configKeyPrefix + key) ?? spec.fallback.stringValue ?? "")
         default: return .double(d.double(forKey: configKeyPrefix + key))
         }
     }
@@ -3477,6 +3483,29 @@ class ActionHandler {
                 } else {
                     why = "expected an integer"
                 }
+            case "str":
+                if let sv = value.stringValue {
+                    let trimmed = sv.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // The passphrase ends up in a URL someone types by hand:
+                    // keep it short, and refuse the characters that would have
+                    // to be percent-encoded to survive the query string.
+                    let forbidden = CharacterSet(charactersIn: "&#?=")
+                    if trimmed.isEmpty {
+                        why = "expected a non-empty string"
+                    } else if trimmed.count > 128 {
+                        why = "longer than 128 characters"
+                    } else if key == "quick_token" && trimmed.rangeOfCharacter(from: forbidden) != nil {
+                        why = "quick_token must not contain & # ? ="
+                    } else if key == "quick_token" && trimmed.count < 4 {
+                        why = "quick_token must be at least 4 characters"
+                    } else if key == "client_name" && trimmed.count > 32 {
+                        why = "client_name is limited to 32 characters"
+                    } else {
+                        stored = .string(trimmed)
+                    }
+                } else {
+                    why = "expected a string"
+                }
             default:
                 if let dv = value.doubleValue {
                     if let lo = spec.min, dv < lo { why = "below lower bound" }
@@ -3495,6 +3524,7 @@ class ActionHandler {
             case .bool(let b): d.set(b, forKey: Self.configKeyPrefix + key)
             case .int(let i): d.set(i, forKey: Self.configKeyPrefix + key)
             case .double(let x): d.set(x, forKey: Self.configKeyPrefix + key)
+            case .string(let s): d.set(s, forKey: Self.configKeyPrefix + key)
             default: d.set(stored.toAny(), forKey: Self.configKeyPrefix + key)
             }
             applied[key] = stored

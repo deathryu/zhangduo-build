@@ -514,6 +514,7 @@ class JSONRPCServer {
                 // Marketing+build, the pair the installer world compares:
                 // "1.0.1 (2)". Distinct from the SDK-style server_version.
                 "app_version": "\(appShort) (\(appBuild))",
+                "client_name": Self.quickCfg(Self.quickNameKey),
             ]
             let data = (try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys])) ?? Data("{}".utf8)
             // Same-origin only: any web page the phone (or a LAN browser)
@@ -572,6 +573,16 @@ class JSONRPCServer {
 
         case ("POST", "/rpc"):
             handleRPC(headers: headers, body: body, connection: connection)
+
+        // The one-shot entry for Shortcuts / automation: a plain GET with no
+        // envelope, loopback only, and a fixed whitelist of four device actions
+        // plus one token-gated script run. LiveContainer blocks system
+        // registration of a guest app (URL schemes, App Intents, extensions), so
+        // a Shortcut cannot call INTO the app — but nothing blocks HTTP, and the
+        // runner is a normal sideloaded app. This is the entry that survives
+        // every install method.
+        case ("GET", "/quick"):
+            handleQuick(query: query, connection: connection)
 
         case ("OPTIONS", _):
             sendHTTPResponse(connection: connection, status: 200, headers: corsHeaders(), body: "")
@@ -1190,6 +1201,266 @@ class JSONRPCServer {
         connection.send(content: responseData, completion: .contentProcessed { _ in
             connection.cancel()
         })
+    }
+
+    // MARK: - Quick entry (GET /quick)
+
+    /// The runner writes its ConfigSpec values under this prefix (see
+    /// ActionHandler.configSpec). /quick reads the two keys it needs straight
+    /// out of the same defaults — same process, same suite — so nothing has to
+    /// be plumbed across the module boundary.
+    private static let quickCfgPrefix = "zhangduo.cfg."
+    private static let quickTokenKey = "quick_token"
+    private static let quickNameKey = "client_name"
+
+    private static func quickCfg(_ key: String) -> String {
+        let raw = UserDefaults.standard.string(forKey: quickCfgPrefix + key) ?? ""
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// One device action at a time, plus a short replay window for the
+    /// idempotent ones. Shortcuts fires blind — a second tap on the action
+    /// button while the first request is still waiting for the main thread
+    /// would otherwise queue behind it and report a timeout for doing exactly
+    /// what had already been done.
+    private static let quickLock = NSLock()
+    private static var quickBusy = false
+    private static var quickRecentAt: [String: TimeInterval] = [:]
+    private static var quickRecentBody: [String: String] = [:]
+    private static let quickDebounce: TimeInterval = 0.7
+
+    /// GET /quick?action=… — the entry that works no matter how the app is
+    /// installed.
+    ///
+    /// LiveContainer does not register a guest app with the system (URL
+    /// schemes, App Intents, extensions are all unavailable), so a Shortcut
+    /// cannot call into the app itself. Nothing blocks HTTP, and the runner is
+    /// an ordinary sideloaded app, so the Shortcut talks to the runner on
+    /// 127.0.0.1:8210 instead. Four fixed actions need no configuration at all;
+    /// the one that runs saved scripts requires `quick_token`, which can only be
+    /// written over the authenticated /rpc channel.
+    private func handleQuick(query: String, connection: NWConnection) {
+        let started = Date().timeIntervalSince1970
+
+        guard isLoopback(connection) else {
+            sendQuickJSON(connection, status: 403, body: [
+                "ok": false,
+                "error": ["code": "not_loopback",
+                          "message": "quick is reachable from this device only (127.0.0.1)."],
+            ])
+            return
+        }
+
+        var q: [String: String] = [:]
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            guard let rawKey = kv.first.map(String.init) else { continue }
+            let rawValue = kv.count > 1 ? String(kv[1]) : ""
+            let key = (rawKey.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? rawKey)
+                .lowercased()
+            let value = rawValue.replacingOccurrences(of: "+", with: " ")
+                .removingPercentEncoding ?? rawValue
+            if !key.isEmpty { q[key] = value }
+        }
+
+        let action = (q["action"] ?? q["a"] ?? "help").lowercased()
+        let tokenSet = !Self.quickCfg(Self.quickTokenKey).isEmpty
+
+        if action == "help" || action.isEmpty {
+            sendQuickJSON(connection, status: 200, body: quickHelp(tokenSet: tokenSet))
+            return
+        }
+
+        var rpc = ""
+        var params: [String: JSONValue] = [:]
+        var debounceKey = action
+
+        switch action {
+        case "dim", "bright":
+            rpc = "set_brightness"
+            var level: Double = (action == "dim") ? 0 : 1
+            if let raw = q["level"] ?? q["value"] ?? q["v"], let d = Double(raw) {
+                level = Swift.min(Swift.max(d, 0), 1)
+            }
+            params["brightness"] = .double(level)
+            debounceKey = "brightness|\(level)"
+
+        case "idle":
+            rpc = "set_idle_timer"
+            let raw = (q["on"] ?? q["disabled"] ?? "1").lowercased()
+            let on = ["1", "true", "yes", "on"].contains(raw)
+            params["disabled"] = .bool(on)
+            debounceKey = "idle|\(on)"
+
+        case "status":
+            rpc = "status"
+            debounceKey = ""
+
+        case "script":
+            rpc = "script.run"
+            guard tokenSet else {
+                sendQuickJSON(connection, status: 403, body: [
+                    "ok": false, "action": action,
+                    "error": ["code": "token_not_set", "message":
+                        "quick_token is not set. Run config.set{key:\"quick_token\", value:\"<your passphrase>\"} "
+                        + "over the encrypted channel, then repeat that string as token= in the URL."],
+                ])
+                return
+            }
+            guard let given = q["token"], given == Self.quickCfg(Self.quickTokenKey) else {
+                sendQuickJSON(connection, status: 403, body: [
+                    "ok": false, "action": action,
+                    "error": ["code": "token_mismatch",
+                              "message": "token missing or wrong (config.get shows quick_token)."],
+                ])
+                return
+            }
+            let name = (q["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else {
+                sendQuickJSON(connection, status: 400, body: [
+                    "ok": false, "action": action,
+                    "error": ["code": "name_required",
+                              "message": "script needs name=<saved script>; script.list shows the names."],
+                ])
+                return
+            }
+            params["name"] = .string(name)
+            if let raw = q["args"], !raw.isEmpty, let data = raw.data(using: .utf8),
+               let value = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                params["args"] = value
+            }
+            if let raw = q["timeout_ms"], let d = Double(raw) { params["timeout_ms"] = .double(d) }
+            if let raw = q["max_calls"], let i = Int(raw) { params["max_calls"] = .int(i) }
+            debounceKey = ""
+
+        default:
+            sendQuickJSON(connection, status: 400, body: [
+                "ok": false, "action": action,
+                "error": ["code": "unknown_action",
+                          "message": "Unknown action '\(action)'. Known: help, dim, bright, idle, status, script."],
+            ])
+            return
+        }
+
+        // The same request inside the replay window already has an answer.
+        if !debounceKey.isEmpty {
+            Self.quickLock.lock()
+            let age = Self.quickRecentAt[debounceKey].map { Date().timeIntervalSince1970 - $0 }
+            let cached = Self.quickRecentBody[debounceKey]
+            Self.quickLock.unlock()
+            if let age = age, age < Self.quickDebounce, let cached = cached {
+                log("→ quick \(action) replayed (\(Int(age * 1000))ms old)")
+                sendQuickJSONRaw(connection, status: 200, json: cached)
+                return
+            }
+        }
+
+        // `status` never takes the lane: it is precisely what you call while
+        // something else is stuck.
+        var holdsLane = false
+        if action != "status" {
+            Self.quickLock.lock()
+            let busy = Self.quickBusy
+            if !busy { Self.quickBusy = true; holdsLane = true }
+            Self.quickLock.unlock()
+            if busy {
+                sendQuickJSON(connection, status: 429, headers: ["Retry-After": "1"], body: [
+                    "ok": false, "action": action,
+                    "error": ["code": "busy",
+                              "message": "another quick action is still running; retry in a moment."],
+                ])
+                return
+            }
+        }
+
+        func releaseLane() {
+            guard holdsLane else { return }
+            Self.quickLock.lock()
+            Self.quickBusy = false
+            Self.quickLock.unlock()
+            holdsLane = false
+        }
+
+        guard let handler = onRPCRequest else {
+            releaseLane()
+            sendQuickJSON(connection, status: 503, body: [
+                "ok": false, "action": action,
+                "error": ["code": "runner_not_ready", "message": "the runner has no RPC handler yet."],
+            ])
+            return
+        }
+
+        log("→ quick \(action) (\(rpc))")
+        handler(rpc, params) { [weak self] result, error in
+            releaseLane()
+            guard let self = self else { return }
+            let ms = Int(((Date().timeIntervalSince1970 - started) * 1000).rounded())
+            var body: [String: Any] = ["ok": error == nil, "action": action, "rpc": rpc, "ms": ms]
+            if let err = error {
+                body["error"] = ["code": err.code, "message": err.message]
+                self.log("← quick \(action) ERR \(String(err.message.prefix(120)))")
+            } else {
+                body["result"] = (result ?? [:]).mapValues { $0.toAny() }
+                self.log("← quick \(action) ok \(ms)ms")
+            }
+            let json = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false}"
+            if !debounceKey.isEmpty, error == nil {
+                Self.quickLock.lock()
+                Self.quickRecentAt[debounceKey] = Date().timeIntervalSince1970
+                Self.quickRecentBody[debounceKey] = json
+                Self.quickLock.unlock()
+            }
+            self.sendQuickJSONRaw(connection, status: 200, json: json)
+        }
+    }
+
+    private func quickHelp(tokenSet: Bool) -> [String: Any] {
+        let base = "http://127.0.0.1:\(port)/quick"
+        return [
+            "ok": true,
+            "endpoint": base,
+            "transport": "GET, loopback only",
+            "auth": "dim/bright/idle/status need nothing; script needs the quick_token set with config.set",
+            "quick_token_configured": tokenSet,
+            "client_name": Self.quickCfg(Self.quickNameKey),
+            "actions": [
+                "dim": ["rpc": "set_brightness", "params": "level=0..1 (default 0)", "auth": "none"],
+                "bright": ["rpc": "set_brightness", "params": "level=0..1 (default 1)", "auth": "none"],
+                "idle": ["rpc": "set_idle_timer", "params": "on=1|0 (default 1)", "auth": "none"],
+                "status": ["rpc": "status", "params": "(none)", "auth": "none"],
+                "script": ["rpc": "script.run",
+                           "params": "name=<saved script> [args=<json>] [timeout_ms=..] [max_calls=..]",
+                           "auth": "token"],
+            ],
+            "examples": [
+                base + "?action=dim",
+                base + "?action=bright",
+                base + "?action=idle&on=1",
+                base + "?action=idle&on=0",
+                base + "?action=status",
+                base + "?action=script&name=acceptance&token=<quick_token>",
+            ],
+            "note": "Percent-encode values containing & = # or non-ASCII characters.",
+        ]
+    }
+
+    private func sendQuickJSON(_ connection: NWConnection, status: Int,
+                               headers: [String: String] = [:], body: [String: Any]) {
+        let data = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]))
+            ?? Data("{}".utf8)
+        let json = String(data: data, encoding: .utf8) ?? "{}"
+        sendQuickJSONRaw(connection, status: status, headers: headers, json: json)
+    }
+
+    private func sendQuickJSONRaw(_ connection: NWConnection, status: Int,
+                                  headers: [String: String] = [:], json: String) {
+        var h = headers
+        h["Cache-Control"] = "no-store"
+        // No CORS headers: nothing in a browser needs this endpoint, and a web
+        // page must not be able to read it if one ever gets in.
+        sendHTTPResponse(connection: connection, status: status, headers: h,
+                         contentType: "application/json; charset=utf-8", body: json, cors: false)
     }
 
     private func removeConnection(_ connection: NWConnection) {
