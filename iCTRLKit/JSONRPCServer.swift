@@ -581,6 +581,14 @@ class JSONRPCServer {
         // a Shortcut cannot call INTO the app — but nothing blocks HTTP, and the
         // runner is a normal sideloaded app. This is the entry that survives
         // every install method.
+        case ("GET", "/manual"), ("GET", "/manual.md"):
+            handleManual(query: query, connection: connection)
+        
+        case ("GET", "/help"):
+            // One guessable alias, pointing at the real thing.
+            sendHTTPResponse(connection: connection, status: 302,
+                             headers: ["Location": "/manual", "Cache-Control": "no-store"],
+                             contentType: "text/plain; charset=utf-8", body: "")
         case ("GET", "/quick"):
             handleQuick(query: query, connection: connection)
 
@@ -653,8 +661,13 @@ class JSONRPCServer {
     }
 
     private func handleSkill(connection: NWConnection) {
-        let md = Self.bundledSkillMarkdown()
-            ?? "# Zhangduo\n\nOperating manual resource missing. Fetch GET /schema for the machine-readable method list and guidance.\n"
+        // One line at the top, in the language the user reads: this endpoint is
+        // English and stays English, but nobody should have to guess where the
+        // Chinese version lives.
+        let pointer = "> 中文说明书：`GET /manual`（整篇）、`GET /manual?format=json`（机器索引）。"
+            + "本文件为英文原版。\n\n"
+        let md = pointer + (Self.bundledSkillMarkdown()
+            ?? "# Zhangduo\n\nOperating manual resource missing. Fetch GET /schema for the machine-readable method list and guidance.\n")
         sendHTTPResponse(connection: connection, status: 200,
                          contentType: "text/markdown; charset=utf-8", body: md)
     }
@@ -1168,6 +1181,7 @@ class JSONRPCServer {
         let statusText: String
         switch status {
         case 200: statusText = "OK"
+        case 302: statusText = "Found"
         case 400: statusText = "Bad Request"
         case 401: statusText = "Unauthorized"
         case 403: statusText = "Forbidden"
@@ -1239,6 +1253,44 @@ class JSONRPCServer {
     /// 127.0.0.1:8210 instead. Four fixed actions need no configuration at all;
     /// the one that runs saved scripts requires `quick_token`, which can only be
     /// written over the authenticated /rpc channel.
+    /// `GET /manual` — the Chinese manual, generated from the same tables the
+    /// server runs on (`RPCMethodRegistry`, `ManualZh`, `quickActions`, the live
+    /// callable list) plus the bundled `Manual.md` narrative.
+    ///
+    /// **Unauthenticated on purpose.** It describes the protocol and nothing
+    /// else: no device id, no tokens, no log contents. Everything it exposes is
+    /// already reachable from `/schema` and `/skill`; the token-gated part of
+    /// this device (`/rpc`, `/logs`, `script.run`) is exactly what the manual
+    /// cannot be used to touch. Requiring an envelope here would mean the
+    /// documentation is unavailable in the one case it is most needed — before
+    /// pairing, or after the envelope key was lost.
+    ///
+    /// `?format=md|html|json` and `?section=<slug>` / `?method=<name>` keep an
+    /// AI from having to pull the entire manual to answer one question.
+    private func handleManual(query: String, connection: NWConnection) {
+        var q: [String: String] = [:]
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            guard let rawKey = kv.first.map(String.init) else { continue }
+            let rawValue = kv.count > 1 ? String(kv[1]) : ""
+            let key = (rawKey.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? rawKey)
+                .lowercased()
+            let value = rawValue.replacingOccurrences(of: "+", with: " ")
+                .removingPercentEncoding ?? rawValue
+            if !key.isEmpty { q[key] = value }
+        }
+        let fmt = q["format"] ?? "md"
+        let section = q["section"] ?? ""
+        let methodName = q["method"] ?? q["m"] ?? ""
+        let out = ManualBuilder.render(format: fmt, section: section, method: methodName)
+        log("→ manual \(fmt) section=\(section.isEmpty ? "-" : section)"
+            + " method=\(methodName.isEmpty ? "-" : methodName)")
+        sendHTTPResponse(connection: connection, status: 200,
+                         headers: ["Cache-Control": "no-store"],
+                         contentType: out.contentType, body: out.text)
+    }
+
+
     private func handleQuick(query: String, connection: NWConnection) {
         let started = Date().timeIntervalSince1970
 
@@ -1271,33 +1323,17 @@ class JSONRPCServer {
             return
         }
 
-        var rpc = ""
-        var params: [String: JSONValue] = [:]
-        var debounceKey = action
+        guard let spec = Self.quickAction(action) else {
+            sendQuickJSON(connection, status: 400, body: [
+                "ok": false, "action": action,
+                "error": ["code": "unknown_action",
+                          "message": "Unknown action '\(action)'. Known: "
+                              + Self.quickActions.map { $0.name }.joined(separator: ", ") + "."],
+            ])
+            return
+        }
 
-        switch action {
-        case "dim", "bright":
-            rpc = "set_brightness"
-            var level: Double = (action == "dim") ? 0 : 1
-            if let raw = q["level"] ?? q["value"] ?? q["v"], let d = Double(raw) {
-                level = Swift.min(Swift.max(d, 0), 1)
-            }
-            params["brightness"] = .double(level)
-            debounceKey = "brightness|\(level)"
-
-        case "idle":
-            rpc = "set_idle_timer"
-            let raw = (q["on"] ?? q["disabled"] ?? "1").lowercased()
-            let on = ["1", "true", "yes", "on"].contains(raw)
-            params["disabled"] = .bool(on)
-            debounceKey = "idle|\(on)"
-
-        case "status":
-            rpc = "status"
-            debounceKey = ""
-
-        case "script":
-            rpc = "script.run"
+        if spec.needsToken {
             guard tokenSet else {
                 sendQuickJSON(connection, status: 403, body: [
                     "ok": false, "action": action,
@@ -1315,32 +1351,21 @@ class JSONRPCServer {
                 ])
                 return
             }
-            let name = (q["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else {
-                sendQuickJSON(connection, status: 400, body: [
-                    "ok": false, "action": action,
-                    "error": ["code": "name_required",
-                              "message": "script needs name=<saved script>; script.list shows the names."],
-                ])
-                return
-            }
-            params["name"] = .string(name)
-            if let raw = q["args"], !raw.isEmpty, let data = raw.data(using: .utf8),
-               let value = try? JSONDecoder().decode(JSONValue.self, from: data) {
-                params["args"] = value
-            }
-            if let raw = q["timeout_ms"], let d = Double(raw) { params["timeout_ms"] = .double(d) }
-            if let raw = q["max_calls"], let i = Int(raw) { params["max_calls"] = .int(i) }
-            debounceKey = ""
+        }
 
-        default:
-            sendQuickJSON(connection, status: 400, body: [
+        // Parameters come from the same table that documents the action
+        // (QuickActionSpec), so dispatch and docs cannot drift apart.
+        let built = Self.quickParams(spec, query: q)
+        if let bad = built.error {
+            sendQuickJSON(connection, status: bad.status, body: [
                 "ok": false, "action": action,
-                "error": ["code": "unknown_action",
-                          "message": "Unknown action '\(action)'. Known: help, dim, bright, idle, status, script."],
+                "error": ["code": bad.code, "message": bad.message],
             ])
             return
         }
+        let rpc = spec.rpc
+        let params = built.params
+        let debounceKey = built.debounceKey
 
         // The same request inside the replay window already has an answer.
         if !debounceKey.isEmpty {
@@ -1417,6 +1442,14 @@ class JSONRPCServer {
 
     private func quickHelp(tokenSet: Bool) -> [String: Any] {
         let base = "http://127.0.0.1:\(port)/quick"
+        // Same table as the dispatcher: an action cannot be documented here and
+        // rejected there, or the reverse.
+        var actions: [String: Any] = [:]
+        for spec in Self.quickActions {
+            actions[spec.name] = ["rpc": spec.rpc, "params": spec.params, "auth": spec.auth]
+        }
+        var examples: [String] = []
+        for spec in Self.quickActions { examples += spec.examples.map { base + $0 } }
         return [
             "ok": true,
             "endpoint": base,
@@ -1424,23 +1457,10 @@ class JSONRPCServer {
             "auth": "dim/bright/idle/status need nothing; script needs the quick_token set with config.set",
             "quick_token_configured": tokenSet,
             "client_name": Self.quickCfg(Self.quickNameKey),
-            "actions": [
-                "dim": ["rpc": "set_brightness", "params": "level=0..1 (default 0)", "auth": "none"],
-                "bright": ["rpc": "set_brightness", "params": "level=0..1 (default 1)", "auth": "none"],
-                "idle": ["rpc": "set_idle_timer", "params": "on=1|0 (default 1)", "auth": "none"],
-                "status": ["rpc": "status", "params": "(none)", "auth": "none"],
-                "script": ["rpc": "script.run",
-                           "params": "name=<saved script> [args=<json>] [timeout_ms=..] [max_calls=..]",
-                           "auth": "token"],
-            ],
-            "examples": [
-                base + "?action=dim",
-                base + "?action=bright",
-                base + "?action=idle&on=1",
-                base + "?action=idle&on=0",
-                base + "?action=status",
-                base + "?action=script&name=acceptance&token=<quick_token>",
-            ],
+            "actions": actions,
+            "examples": examples,
+            "manual": "http://127.0.0.1:\(port)/manual",
+            "manual_hint": "GET /manual is the full Chinese manual; ?format=json is the AI index.",
             "note": "Percent-encode values containing & = # or non-ASCII characters.",
         ]
     }

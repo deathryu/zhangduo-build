@@ -1306,9 +1306,26 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 if status == .advertising { self.setLocalNetworkAccess("granted") }
             }
         }
+        // The manual is generated from runtime truth, so hand it the tables that
+        // only exist in the runner — the script callable whitelist and the real
+        // config keys — before the server can answer /manual or `help`.
+        ManualRuntime.callable = ZhangduoScriptStore.callable.sorted()
+        ManualRuntime.denied = ZhangduoScriptStore.denied.sorted()
+        ManualRuntime.configKeys = ActionHandler.manualConfigKeys()
+
         srv.onRPCRequest = { [weak self] method, params, completion in
             guard let self = self else {
                 completion(nil, .internalError)
+                return
+            }
+
+            // `help` reads a build-time table: no UI, no state, no device data.
+            // Answer it ahead of the watchdog so the manual stays reachable in
+            // the one case it is most needed — while another lane is wedged.
+            if method == "help" {
+                Self.logBuffer.append("→ help \(params?["section"].map { "\($0)" } ?? "-")")
+                let answered = ManualBuilder.helpResult(params: params)
+                completion(answered.0, answered.1)
                 return
             }
 

@@ -1837,7 +1837,7 @@ class ActionHandler {
         "type_text",
         "stream", "frames", "app_recent", "recent_apps",
         "config.get", "config_get", "config.set", "config_set",
-        "status", "runner_status",
+        "status", "runner_status", "help",
         "gesture", "cleanup", "doctor", "app_cache",
         "page_signature", "page_diff", "chat_anchors",
         "icon_memory", "icon_memory_set",
@@ -3399,6 +3399,25 @@ class ActionHandler {
     ]
 
     private static let configKeyPrefix = "zhangduo.cfg."
+
+    /// 手册用：配置键的真实表（键名 / 类型 / 默认值）。
+    ///
+    /// 只给默认值，**不给当前值**——`/manual` 是免鉴权的，把一个已经设过的
+    /// `quick_token` 漏进去等于把 /quick 的写操作送人。字符串型一律只说「有值」。
+    static func manualConfigKeys() -> [(key: String, kind: String, fallback: String)] {
+        configSpec.keys.sorted().map { key in
+            let spec = configSpec[key]!
+            let fallback: String
+            switch spec.fallback {
+            case .string(let s): fallback = s.isEmpty ? "（空）" : "（已设置，不回显）"
+            case .double(let d): fallback = String(format: "%g", d)
+            case .int(let i): fallback = String(i)
+            case .bool(let b): fallback = b ? "true" : "false"
+            default: fallback = "—"
+            }
+            return (key, spec.kind, fallback)
+        }
+    }
 
     private static func configValue(_ key: String) -> JSONValue? {
         guard let spec = configSpec[key] else { return nil }

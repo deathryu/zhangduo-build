@@ -548,6 +548,17 @@ struct RPCMethodRegistry {
             ],
             returns: "{stable, scrolls, direction, max_scrolls, motion_check, signature, elapsed_ms, budget_ms, position?, at_end?, budget_exhausted?, note?} - motion_check:\"unavailable\" means the tree could not be read, so stability was not actually verified"
         ),
+        RPCMethodDef(
+            name: "help",
+            description: "Return this device's built-in manual, in Chinese. This is the fast path when you do not know which method to call or what a parameter means: no authentication beyond the usual envelope, no UI, no state touched, no device data. Ask for one section or one method rather than the whole manual when context is tight. The same content is served unauthenticated as GET /manual (with ?format=html for a page), and GET /help redirects there.",
+            params: [
+                RPCParamDef(name: "section", type: "string", required: false, description: "section slug: overview, quickstart, endpoints, quick, methods, scripts, icons, reading, workflows, errors, config, version. Empty or absent with no method means the whole manual"),
+                RPCParamDef(name: "method", type: "string", required: false, description: "one RPC method name; returns only that method's entry (what it does, params, returns, a runnable example)"),
+                RPCParamDef(name: "format", type: "string", required: false, description: "md (default) or json (structured index: version, groups, per-method zh summary, endpoints, quick actions, config keys, error codes)"),
+            ],
+            returns: "{format, content_type, text} - text is the requested fragment itself; content_type says how to read it"
+        ),
+
     ]
 
     static func generateJSONSchema() -> [[String: Any]] {
