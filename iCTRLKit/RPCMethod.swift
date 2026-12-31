@@ -279,9 +279,9 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "activate_app",
-            description: "Bring an already-installed app to the foreground. Like launch_app but uses XCUIApplication.activate. Errors if the app isn't installed / can't be activated.",
+            description: "Bring an already-installed app to the foreground. Like launch_app but uses XCUIApplication.activate. Omit bundle_id to go back to the previous app: whatever this runner opened most recently that is not already in front (app_recent shows that list). Errors if the app isn't installed / can't be activated, or if no bundle_id was given and there is no previous app to fall back to.",
             params: [
-                RPCParamDef(name: "bundle_id", type: "string", required: true, description: "App bundle identifier"),
+                RPCParamDef(name: "bundle_id", type: "string", required: false, description: "App bundle identifier; omit to switch back to the previous app"),
             ],
             returns: "{message}"
         ),
@@ -391,6 +391,26 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "text", type: "string", required: false, description: "text to put on the pasteboard; empty clears it"),
             ],
             returns: "{written, empty, note?}"
+        ),
+        RPCMethodDef(
+            name: "stream",
+            description: "A short burst of frames so a caller can see a transition instead of a state — the cheap version of the video stream, for 'what happened between these two taps'. Frames are hard-downscaled by default because the shape of the change is the point, not the pixels. changed_only drops frames whose bytes did not move (the JPEG encoder is deterministic, so an unchanged screen re-encodes identically), which is what keeps a burst small. Hard caps: 8 frames, 3 fps, 3MB total. Aliases: frames.",
+            params: [
+                RPCParamDef(name: "fps", type: "double", required: false, description: "frames per second, default 1, 0.2...3"),
+                RPCParamDef(name: "count", type: "int", required: false, description: "how many frames to take, default 4, 1...8"),
+                RPCParamDef(name: "quality", type: "double", required: false, description: "JPEG quality, default 0.5, 0.1...0.8"),
+                RPCParamDef(name: "scale", type: "double", required: false, description: "pixels per point, default 0.5, 0.1...1 — lower is smaller and faster"),
+                RPCParamDef(name: "changed_only", type: "boolean", required: false, description: "true (default) skips a frame identical to the previous one"),
+            ],
+            returns: "{frames[{index, at_ms, bytes, signature, format, encoding, data}], count, requested, fps, quality, scale, changed_only, skipped_unchanged, bytes, total_ms, stopped_early?, note?}"
+        ),
+        RPCMethodDef(
+            name: "app_recent",
+            description: "What this runner has opened lately, most recent first, with the display names it already cached. Exists so a caller can hop back to the previous app without resolve_app-ing its way there. aliases: recent_apps.",
+            params: [
+                RPCParamDef(name: "limit", type: "int", required: false, description: "how many entries, default 8, 1...8"),
+            ],
+            returns: "{apps[{bundle, index, front, name?}], count, remembered, foreground_bundle?, note}"
         ),
         RPCMethodDef(
             name: "config.get",

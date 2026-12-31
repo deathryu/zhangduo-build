@@ -1679,6 +1679,8 @@ class ActionHandler {
             return deviceInfo()
         case "screenshot":
             return screenshot(cmd)
+        case "stream", "frames":
+            return streamFrames(cmd)
         case "tap":
             return tap(cmd)
         case "double_tap":
@@ -1757,6 +1759,8 @@ class ActionHandler {
             return launchApp(cmd)
         case "activate_app":
             return activateApp(cmd)
+        case "app_recent", "recent_apps":
+            return appRecent(cmd)
         case "terminate_app":
             return terminateApp(cmd)
         case "page_source", "view_tree", "ui_tree":
@@ -1839,6 +1843,7 @@ class ActionHandler {
         "screen_text", "ocr", "terminate_app", "type", "ui_tree", "unlock", "view_tree", "wait",
         "set_brightness", "get_brightness", "set_idle_timer", "pasteboard_get",
         "pasteboard_set", "type_text",
+        "stream", "frames", "app_recent", "recent_apps",
         "config.get", "config_get", "config.set", "config_set",
         "status", "runner_status", "flow.run", "flow_run",
         "gesture", "cleanup", "doctor", "app_cache",
@@ -4476,8 +4481,19 @@ class ActionHandler {
     }
 
     private func activateApp(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
-        guard let bundleId = cmd.bundleId else {
-            return (nil, JSONRPCError(code: -32602, message: "activate_app requires a 'bundle_id'", data: nil))
+        // Without a bundle_id this becomes "go back to the previous app": the runner
+        // already remembers what it opened, so the useful target is the most recent
+        // one that is not already in front. Making the caller remember ids it never
+        // chose is how a single switch turns into an extra resolve_app.
+        let explicitTarget = (cmd.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let frontNow = resolveForegroundBundleId()
+        let previous = recentApps.first { $0 != frontNow }
+        let target: String? = explicitTarget.isEmpty ? previous : explicitTarget
+        guard let bundleId = target else {
+            return (nil, JSONRPCError(code: -32602,
+                message: "activate_app needs a 'bundle_id': this runner has no other remembered app to go back to yet. "
+                    + "app_recent lists what it does remember; launch_app opens a fresh one.",
+                data: nil))
         }
         // Opening a running app through LSApplicationWorkspace brings it to the
         // front, like tapping its icon, and returns at once. It is tried first:
@@ -10035,6 +10051,120 @@ class ActionHandler {
             }
         }
         return false
+    }
+
+    /// A short burst of frames, so a caller can see a transition instead of a state.
+    ///
+    /// The video stream exists for watching continuously; this answers the cheaper
+    /// question "what happened between these two taps". Frames come from the same
+    /// fast full-screen capture and are downscaled hard by default, because what
+    /// matters is the shape of the change, not the pixels. changed_only drops a
+    /// frame whose bytes did not move, which is what keeps a burst small: the JPEG
+    /// encoder is deterministic, so an unchanged screen re-encodes to identical
+    /// bytes and the comparison costs nothing but a hash.
+    private func streamFrames(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = nowMonotonic
+        let p = cmd.rawParams ?? [:]
+        let fps = min(max(p["fps"]?.doubleValue ?? 1.0, 0.2), 3.0)
+        let wantCount = min(max(p["count"]?.intValue ?? cmd.maxElements ?? 4, 1), 8)
+        let quality = min(max(p["quality"]?.doubleValue ?? 0.5, 0.1), 0.8)
+        let scale = min(max(p["scale"]?.doubleValue ?? 0.5, 0.1), 1.0)
+        let changedOnly = p["changed_only"]?.boolValue ?? true
+        let gap = 1.0 / fps
+        let frame = pointSize
+        let targetPixels = CGSize(width: frame.width * scale, height: frame.height * scale)
+        let byteBudget = 3_000_000
+
+        var frames: [JSONValue] = []
+        var totalBytes = 0
+        var skipped = 0
+        var lastSignature = ""
+        var stoppedEarly: String?
+
+        for i in 0..<wantCount {
+            if i > 0 { Thread.sleep(forTimeInterval: gap) }
+            let image = XCUIScreen.main.screenshot().image
+            let data = Self.encodeJPEG(image, targetPixels: targetPixels, quality: quality)
+            var hash: UInt64 = 0xcbf29ce484222325
+            for b in data {
+                hash ^= UInt64(b)
+                hash = hash &* 0x100000001b3
+            }
+            let signature = String(format: "%016llx", hash)
+            if changedOnly, i > 0, signature == lastSignature {
+                skipped += 1
+                continue
+            }
+            lastSignature = signature
+            if totalBytes + data.count > byteBudget {
+                stoppedEarly = "byte budget reached (\(totalBytes) bytes); lower scale or quality, or ask for fewer frames"
+                break
+            }
+            totalBytes += data.count
+            frames.append(.object([
+                "index": .int(i),
+                "at_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+                "bytes": .int(data.count),
+                "signature": .string(signature),
+                "format": .string("jpeg"),
+                "encoding": .string("base64"),
+                "data": .string(data.base64EncodedString()),
+            ]))
+        }
+
+        var out: [String: JSONValue] = [
+            "frames": .array(frames),
+            "count": .int(frames.count),
+            "requested": .int(wantCount),
+            "fps": .double(fps),
+            "quality": .double(quality),
+            "scale": .double(scale),
+            "changed_only": .bool(changedOnly),
+            "skipped_unchanged": .int(skipped),
+            "bytes": .int(totalBytes),
+            "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+        ]
+        if let why = stoppedEarly { out["stopped_early"] = .string(why) }
+        if frames.count == 1, skipped > 0 {
+            out["note"] = .string("Only one distinct frame: the screen did not change. "
+                                  + "Set changed_only=false to get the duplicates anyway.")
+        }
+        return (out, nil)
+    }
+
+    /// What this runner has opened lately, most recent first.
+    ///
+    /// A caller hopping back to the previous app should not have to resolve_app its
+    /// way there: the runner already remembers what it opened, in order, and the app
+    /// cache already holds the display names.
+    private func appRecent(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let limit = min(max(cmd.rawParams?["limit"]?.intValue ?? cmd.maxElements ?? 8, 1), 8)
+        let front = resolveForegroundBundleId()
+        let names = appCacheLoad()
+        var rows: [JSONValue] = []
+        for (i, bid) in recentApps.prefix(limit).enumerated() {
+            var row: [String: JSONValue] = [
+                "bundle": .string(bid),
+                "index": .int(i),
+                "front": .bool(bid == front),
+            ]
+            if let n = names[bid] { row["name"] = .string(n) }
+            rows.append(.object(row))
+        }
+        var out: [String: JSONValue] = [
+            "apps": .array(rows),
+            "count": .int(rows.count),
+            "remembered": .int(recentApps.count),
+        ]
+        if let front = front { out["foreground_bundle"] = .string(front) }
+        if rows.isEmpty {
+            out["note"] = .string("Nothing opened through this runner yet, so there is no previous app "
+                                  + "to go back to. activate_app or launch_app once and it starts remembering.")
+        } else {
+            out["note"] = .string("activate_app without a bundle_id switches to the first entry that is "
+                                  + "not already in front.")
+        }
+        return (out, nil)
     }
 
     /// Waits on the device until the screen changes.
