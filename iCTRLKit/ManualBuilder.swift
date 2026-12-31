@@ -201,7 +201,7 @@ enum ManualBuilder {
     private static func quickTable() -> String {
         var rows = ["| action | 对应 RPC | 鉴权 | 参数 | 示例 |", "| --- | --- | --- | --- | --- |"]
         for spec in JSONRPCServer.quickActions {
-            rows.append("| `\(spec.name)` | `\(spec.rpc)` | \(spec.auth == "token" ? "**要 token**" : "免") | \(spec.params) | `\(spec.example)` |")
+            rows.append("| `\(spec.name)` | `\(spec.rpc)` | \(spec.auth == "token" ? "**要 token**" : "免") | \(spec.params) | `\(spec.examples.first ?? "")` |")
         }
         return rows.joined(separator: "\n")
     }
@@ -385,7 +385,7 @@ enum ManualBuilder {
             "language": "zh",
             "endpoints": endpoints.map { ["path": $0.path, "method": $0.method, "auth": $0.auth, "purpose": $0.purpose] },
             "quick_actions": JSONRPCServer.quickActions.map {
-                ["name": $0.name, "rpc": $0.rpc, "auth": $0.auth, "params": $0.params, "example": $0.example]
+                ["name": $0.name, "rpc": $0.rpc, "auth": $0.auth, "params": $0.params, "example": $0.examples.first ?? ""]
             },
             "groups": groups,
             "method_count": methods.count,
