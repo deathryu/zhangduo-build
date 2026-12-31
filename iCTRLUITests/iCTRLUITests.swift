@@ -1062,7 +1062,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
         // authorization grants. A usable answer means the grant landed.
 
-        guard waitUntilTestable(timeout: 120, grace: 45) else {
+        guard waitUntilTestable(timeout: 60) else {
 
             Self.logBuffer.append("🏠 auto-background skipped — XCTest never became testable")
 
@@ -1122,18 +1122,11 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
     /// smaller problem than suspending mid-prompt.
 
-    private func waitUntilTestable(timeout: TimeInterval, grace: TimeInterval = 0) -> Bool {
+    private func waitUntilTestable(timeout: TimeInterval) -> Bool {
 
         let deadline = Date().addingTimeInterval(timeout)
 
         var logged = false
-
-        // Set the moment a system surface is seen covering us, so that once the user
-        // has actually typed the passcode we can leave promptly instead of sitting out
-        // the whole grace window.
-        var lastPromptAt = Date.distantPast
-
-        let started = Date()
 
         var lastReport = Date.distantPast
 
@@ -1165,8 +1158,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
             // exactly how "I open the runner and it minimises instantly" happens.
             let deviceLocked = LockStateMonitor.shared().isLocked
             if sceneBlocked || deviceLocked {
-
-                lastPromptAt = Date()
 
                 // Periodic rather than once: a silent 30s wait is
 
@@ -1201,24 +1192,14 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
             }
 
             // 0 == unknown; anything else means the accessibility channel answered.
-
             // A usable SpringBoard answer is necessary but NOT sufficient: while the
             // "enter passcode to enable UI automation" sheet is up, SpringBoard is the
             // foreground app, so this probe answers happily *before* the user has typed
-            // anything. Suspending on that alone is what takes the sheet away and makes
-            // the runner look like it minimises on open with no chance to type — so hold
-            // for a minimum window first, and only shorten it once a prompt was actually
-            // seen (then one extra second covers its dismissal animation).
-            // Never let a brief blip of the sheet shorten the wait. Seeing the sheet and
-            // then seeing our own scene active again does NOT mean it was answered: on the
-            // device the sheet stays up, the runner minimises anyway, and switching back
-            // shows the same sheet still waiting for input. The old one-second shortcut
-            // read that blip as "answered" and suspended on it. The floor is now the full
-            // grace window, pushed out again every time the sheet is seen.
-            let floor = Swift.max(started.addingTimeInterval(grace),
-                                  lastPromptAt.addingTimeInterval(20))
-            let settled = Date() >= floor
-            if raised == nil, state != 0, settled { return true }
+            // anything. That is exactly why the covering-surface check above returns
+            // early: this line is only reached when nothing is in front of us, so no
+            // timer and no guessed grace window is involved (guessing one is what made
+            // a second launch sit and wait for no reason at all).
+            if raised == nil, state != 0 { return true }
 
             if !logged {
 

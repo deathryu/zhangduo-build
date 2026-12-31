@@ -60,6 +60,7 @@ static double sEarlyBackgroundStartedAt = 0.0;
 /// "no key window" means "still booting", not "covered by a prompt" — reading the
 /// two as the same thing is what made a slow launch look like a stuck one.
 static BOOL sSawOwnKeyWindow = NO;
+
 static double sLastBackgroundLogAt = -100.0;    // CACurrentMediaTime() past which we give up
 static int    sReKickAttempts    = 0;      // diagnostics: how many re-kicks fired
 static BOOL   sReKickInFlight     = NO;     // don't overlap re-kicks
@@ -286,12 +287,22 @@ static void swizzled_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> de
 /// UIKit maintains this independently of XCTest, so unlike XCUIApplication it is
 /// safe to read this early.
 + (BOOL)isCoveredBySystemPrompt {
-    // Our own key window being up and visible is the strongest evidence that
-    // nothing is covering us — stronger than the scene's activationState, which
-    // also reads `foregroundInactive` while the scene is still coming up. That
-    // overlap is exactly the case this check has to get right: waiting here
-    // because we could not tell "booting" from "covered" is what left the runner
-    // parked on a black screen until the retries ran out.
+    // Ask about the COVERING SURFACE FIRST, exactly as the original iCTRL runner
+    // does. XCTest's "enter passcode to enable UI automation" sheet is shown a
+    // moment AFTER our own window is already up, so "our key window is visible"
+    // is ALSO true during the passcode entry. Treating it as proof that nothing
+    // covers us is what suspended the runner on top of the sheet and took it away
+    // before it could be answered — "it minimises on open, no chance to type".
+    // The sheet deactivates our scene while it is up, and activationState is the
+    // first-party read of that, so this check must not be short-circuited.
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (scene.activationState == UISceneActivationStateForegroundInactive) {
+            return YES;
+        }
+    }
+    // Nothing is covering us. Only suspend once our own key window is actually on
+    // screen; before that has ever happened this is a launch still in progress, and
+    // suspending into it leaves a parked black window.
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) { continue; }
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
@@ -299,14 +310,6 @@ static void swizzled_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> de
                 sSawOwnKeyWindow = YES;
                 return NO;
             }
-        }
-    }
-    // No key window of ours yet. Before one has ever appeared this is a launch in
-    // progress and we must not suspend into it; afterwards it means something is
-    // genuinely in front of us.
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundInactive) {
-            return YES;
         }
     }
     return !sSawOwnKeyWindow;
