@@ -162,41 +162,6 @@ struct RPCMethodRegistry {
             returns: "{message, screen, moved, position?, at_end?, hint?}. **moved:false means the gesture changed nothing** — you are at the end of the scrollable content in that direction, so scrolling again is wasted. `position` gives {percent, fraction, scrolled_pt, scrollable_pt, content_pt, content_top_y, content_bottom_y, rows_seen, row_estimate, confidence} derived from row frames; check `confidence` (estimated | low | exact) before trusting it, and note lazily-built lists report only visible rows so the figure pins near 0 or 100. A page still loading also reads as unmoved."
         ),
         RPCMethodDef(
-            name: "collect",
-            description: "Read a long list in ONE call: reads the visible screen, then pages down (the same precise, overlapping page as `page`) and reads again, up to `pages` times, stopping at the end. Returns only text it has not returned before for this app (consecutive calls continue the list, nothing repeated), each item with its type and frame so you can tap it by {x,y}. Use instead of page + page_source pairs on feeds and search results; it costs about 1s a screen. On a screen whose channel is ocr pass source:'ocr' (OCR per screen, ~1.5s each); in auto mode it switches to OCR by itself when the app stops answering accessibility (long-scrolled feeds).",
-            params: [
-                RPCParamDef(name: "pages", type: "integer", required: false, description: "Page moves after the first read (default 3, max 8); 0 = just read the current screen."),
-                RPCParamDef(name: "direction", type: "string", required: false, description: "'down' (default) or 'up'"),
-                RPCParamDef(name: "min_length", type: "integer", required: false, description: "Skip labels shorter than this many characters (default 2)."),
-                RPCParamDef(name: "fresh", type: "boolean", required: false, description: "true = forget what earlier collect calls returned (start a new list)."),
-                RPCParamDef(name: "source", type: "string", required: false, description: "'auto' (default: the tree, switching to OCR when the app's accessibility stops answering), 'tree', or 'ocr' (screens whose channel is ocr)."),
-            ],
-            returns: "{items:[{text, type, x, y, width, height, screen}], new_count, screens_read, at_end, elapsed_ms, hint}"
-        ),
-        RPCMethodDef(
-            name: "scroll_to_element",
-            description: "Scroll until an element is IN VIEW (inside the content area, not merely present in the tree), then return a stable 'ref' plus its tap point. If the element is already in the tree off screen it drags straight to it in one precise move; otherwise it searches, reversing once at an end when no direction is given, and reports 'NOT anywhere in this view' after reaching both ends — trust that and check the page/date/tab instead of scrolling further. Matching is EXACT by default (label == element_id, or accessibility id) to avoid hitting the wrong element — pass match:'contains' for a loose substring match. Narrow further with element_type. IMPORTANT: element_id must be the ACCESSIBILITY LABEL (from page_source), which may differ from on-screen text (e.g. a button showing '添加至购物袋' may have label '添加'). Prefer this over manual swipe loops.",
-            params: [
-                RPCParamDef(name: "element_id", type: "string", required: true, description: "Exact accessibility label or identifier (see page_source)"),
-                RPCParamDef(name: "match", type: "string", required: false, description: "'exact' (default) or 'contains' (substring)"),
-                RPCParamDef(name: "element_type", type: "string", required: false, description: "Restrict to a type: button/textfield/label/image/cell/switch/icon"),
-                RPCParamDef(name: "direction", type: "string", required: false, description: "Finger direction to search in when the target is not in the tree yet: up/down/left/right. Omit it to search up (reveal below) and then the other way; give it to search one way only."),
-                RPCParamDef(name: "distance", type: "number", required: false, description: "Max scroll moves (default: 12). Aimed moves go exactly to a known target; searching moves are ~60% of the scroll area at a speed that adds no momentum, so nothing is skipped. Stops early at the end of the content."),
-                RPCParamDef(name: "bundle_id", type: "string", required: false, description: "App to search; default = detected foreground app"),
-            ],
-            returns: "{found, swipes, ref, x, y, center_x, center_y, label, visibility, hint} — then tap by {ref}. Label matching ignores invisible formatting characters."
-        ),
-        RPCMethodDef(
-            name: "scroll",
-            description: "DEPRECATED — use 'swipe' instead (it supports velocity/momentum, custom distance, and start point), or 'scroll_to_element' to reach a specific element. This coarse full-screen scroll is kept only for compatibility.",
-            params: [
-                RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
-                RPCParamDef(name: "settle_timeout", type: "number", required: false, description: "Max seconds to wait for the screen to settle (default 2, max 3)."),
-                RPCParamDef(name: "direction", type: "string", required: false, description: "Direction: up/down/left/right (default: down)"),
-            ],
-            returns: "{message}"
-        ),
-        RPCMethodDef(
             name: "type",
             description: "Type text into the focused input field. A text field must already have keyboard focus — tap a real textfield first (see 'searching_and_typing'). The text is sent as key events. Some custom inputs (chat bars drawn by the app) drop focus when key events arrive and never take the text: when the keyboard was up before typing and is gone after, type taps the field again and enters the text on the on-screen keyboard's keys instead (response via:\"keyboard\" plus a note; about a second per character; Han text goes in as pinyin plus the matching candidate; it never presses Return/Send unless submit:true). If that can't be done either, type fails with an error rather than reporting success. When no keyboard could be seen before typing, the response may carry an advisory 'warning'. Set clear:true to EMPTY the field before typing (replace its contents); set submit:true to append Return/Search so the field's action (search/go/send) fires. See searching_and_typing guidance for the full search flow.",
             params: [
@@ -260,14 +225,6 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "distance", type: "number", required: false, description: "Max results to return (default: 5, max 25)"),
             ],
             returns: "{count, term, source:'offline'|'app_store', apps:[{name, bundle_id, source?, installed_here?, last_opened?, developer?, category?, rating?, ...}], hint}"
-        ),
-        RPCMethodDef(
-            name: "open_url",
-            description: "Open a URL from the device — a custom app scheme, a universal/https link, or a deep link to a specific feature. Use this to jump into an app or a particular screen (e.g. 'weixin://' opens WeChat, 'alipays://platformapi/startapp?appId=…' opens an Alipay mini-program, 'https://…' opens in the default browser/handler, 'tel:10086' dials), or to jump BACK to a caller app via its callback URL (e.g. 'minis://done?status=ok'). For simply bringing an app to the front by identity, prefer launch_app with a bundle_id. URL-encode query values as needed.",
-            params: [
-                RPCParamDef(name: "url", type: "string", required: true, description: "The URL to open (scheme://… or https://…)"),
-            ],
-            returns: "{message}"
         ),
         RPCMethodDef(
             name: "launch_app",
@@ -383,14 +340,6 @@ struct RPCMethodRegistry {
             description: "Read the general pasteboard inside the runner process. iOS may show its own paste-permission prompt, and the runner cannot dismiss it, so a denial surfaces as has_strings=false rather than an error.",
             params: [],
             returns: "{text, length, has_strings, change_count, note?}"
-        ),
-        RPCMethodDef(
-            name: "pasteboard_set",
-            description: "Write the general pasteboard. Paired with a long press and 粘贴 it is the fallback for a field that ignores typed text — web views and IME-hostile inputs mostly — and it is also how text is handed over without typing at all.",
-            params: [
-                RPCParamDef(name: "text", type: "string", required: false, description: "text to put on the pasteboard; empty clears it"),
-            ],
-            returns: "{written, empty, note?}"
         ),
         RPCMethodDef(
             name: "stream",

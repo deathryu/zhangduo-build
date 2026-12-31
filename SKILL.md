@@ -46,7 +46,7 @@ $I call tap '{"ref":"<ref>"}'
 
 ## Waiting: actions settle for you — never sleep
 
-`tap`, `double_tap`, `long_press`, `swipe`, `drag`, `page`, `scroll`, `type`, `clear_text` **wait until the screen stops changing** (low-res frame compare, up to 2s) and report it:
+`tap`, `double_tap`, `long_press`, `swipe`, `drag`, `page`, `type`, `clear_text` **wait until the screen stops changing** (low-res frame compare, up to 2s) and report it:
 `settle:{stable, screen_changed, waited_ms}`, plus a `hint` saying so.
 - **`stable:true` → read right away, no waiting of any kind.**
 - `screen_changed:false` → the action did nothing visible; check the target before repeating it.
@@ -67,11 +67,9 @@ for i in 1 2 3 4 5 6; do $I call screen_text '{"element_id":"<new screen text>"}
 | `type` | `text` | `submit`, `clear` |
 | `resolve_app` | `text` | — |
 | `launch_app` / `activate_app` / `terminate_app` | `bundle_id` | — |
-| `open_url` | `url` | — |
 | `home` | — | — |
 | `page_source` | — | `visible_only`, `max_children`, `filter`, `bundle_id`, `enhanced` |
 | `page` | — | `direction`, `distance` (screens) |
-| `collect` | — | `pages`, `min_length`, `fresh` |
 | `swipe` | — | `direction`, `distance` (points), `velocity`, `x`, `y` |
 | `screenshot` | — | `scale`, `format`, `quality` |
 
@@ -81,10 +79,10 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 
 ## Timeouts and recovery
 
-- The server answers a UI call after **6s** (15s for `page_source`, `collect`, `screen_text`, `tap_element`, `find_and_tap`) even if still working. UI calls run **one at a time**; a stuck one can't be cancelled, and calls behind it time out too, saying *"has NOT run yet: queued behind X"*: they will still run later, so **do not resend them**.
+- The server answers a UI call after **6s** (15s for `page_source`, `screen_text`, `tap_element`, `find_and_tap`) even if still working. UI calls run **one at a time**; a stuck one can't be cancelled, and calls behind it time out too, saying *"has NOT run yet: queued behind X"*: they will still run later, so **do not resend them**.
 - After two timeouts in a row, UI calls are rejected at once (the message names the stuck call). Recovery: `reset`, then poll `logs` every few seconds until it ends (typically 15–45s), then retry. `reset` can't stop a running call.
 - **Only `logs`, `config` and `reset` answer while the UI queue is stuck.** `device_info` shares the UI queue, so it's no health probe; use `logs`.
-- Client timeout ≥30s. After restarting your side, reuse the cached key and `bundle_id`s and return via a deep link (`open_url`).
+- Client timeout ≥30s. After restarting your side, reuse the cached key and `bundle_id`s, then bring 掌舵 back with `activate_app`.
 
 ## Finding and tapping
 
@@ -111,22 +109,21 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 
 - **Default: `page_source{visible_only:true, max_children:50}`** — on-screen nodes only, well under 1s even on long feeds.
 - `filter:{text|label|type:"…"}` returns matching nodes + ancestors — cheap harvesting of repeated values (prices, titles).
-- **`tree_growth:true`**: the list keeps rows you scrolled past; 掌舵 then reads only its visible cells (`visible_cells`). Long reads: `collect`; relaunching resets it.
+- **`tree_growth:true`**: the list keeps rows you scrolled past; 掌舵 then reads only its visible cells (`visible_cells`).
 - `enhanced:true`: whole tree + text drawn in images (`ocr_only`). Slower; only when asked.
 - **Thin tree?** When `channel.recommended` is `ocr` (or `sparse_hint`/`viewport_warning` appears), read with `screen_text`: text plus tap points.
 - `max_elements` (default 2000, cap 4000): on `truncated:true` narrow with `filter`/`visible_only`, don't raise it.
 
 ## Scrolling
 
-- **Long lists/feeds: `collect{pages:N}`** (≤8) reads, pages, reads… in ONE call (~1.5s a screen), returning only new text; call again to continue. It falls back to OCR when the tree is thin, slow or unresponsive. `page` moves ⅔ of a screen, no momentum. Don't read with `swipe`.
-- `page`/`scroll` report `moved`. **`moved:false` (`at_end:true`) means stop** (a loading page also looks unmoved: read once more if more is expected). `keyboard_closed:true`: only the keyboard closed; page again.
+- **Long lists/feeds**: `page` moves ⅔ of a screen, no momentum. Read, page, read again; don't read with `swipe`.
+- `page` reports `moved`. **`moved:false` (`at_end:true`) means stop** (a loading page also looks unmoved: read once more if more is expected). `keyboard_closed:true`: only the keyboard closed; page again.
 - `position` says where you are; trust it only with `confidence` `estimated`/`exact`.
 
 ## Apps
 
 - `resolve_app` looks offline first (`opened_here` = launched on this device before — use it directly; then a built-in catalog), else the App Store. Only `opened_here` is about *this* device.
 - **`launch_app` is the real install test**: success = installed, error = not. Newer iOS refuses `list_apps`; it then lists only apps opened via 掌舵 (`source:"opened_history"`). Never report "not installed" from a lookup or an empty list.
-- `open_url{url}` opens any scheme / deep link / universal link — end with the caller's own scheme, if any, to hand control back.
 - **No target app**: reads and actions apply to what is on screen. Apps jump (login, payment, ads): after a surprise, read first.
 - Coordinate actions and `type` return `page_check`; **`same_page:false`** = the screen had changed, before the action, since you last saw it: read, check what you hit, fix.
 
