@@ -1062,7 +1062,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
         // authorization grants. A usable answer means the grant landed.
 
-        guard waitUntilTestable(timeout: 30) else {
+        guard waitUntilTestable(timeout: 180, grace: 45) else {
 
             Self.logBuffer.append("🏠 auto-background skipped — XCTest never became testable")
 
@@ -1122,11 +1122,18 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
     /// smaller problem than suspending mid-prompt.
 
-    private func waitUntilTestable(timeout: TimeInterval) -> Bool {
+    private func waitUntilTestable(timeout: TimeInterval, grace: TimeInterval = 0) -> Bool {
 
         let deadline = Date().addingTimeInterval(timeout)
 
         var logged = false
+
+        // Set the moment a system surface is seen covering us, so that once the user
+        // has actually typed the passcode we can leave promptly instead of sitting out
+        // the whole grace window.
+        var sawPrompt = false
+
+        let started = Date()
 
         var lastReport = Date.distantPast
 
@@ -1152,7 +1159,14 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
             }
 
-            if sceneBlocked {
+            // A locked screen counts as blocked for the same reason: the unlock sheet and
+            // XCTest's "enter passcode to enable UI automation" prompt are system surfaces,
+            // and suspending into them tears them down — the user never gets to type, which is
+            // exactly how "I open the runner and it minimises instantly" happens.
+            let deviceLocked = LockStateMonitor.shared().isLocked
+            if sceneBlocked || deviceLocked {
+
+                sawPrompt = true
 
                 // Periodic rather than once: a silent 30s wait is
 
@@ -1164,7 +1178,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
                     let left = Int(deadline.timeIntervalSinceNow)
 
-                    Self.logBuffer.append("🏠 waiting — a system prompt is covering the runner "
+                    Self.logBuffer.append("🏠 waiting — authorisation window "
 
                                         + "(passcode / authorization, \(left)s left)")
 
@@ -1188,7 +1202,15 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
             // 0 == unknown; anything else means the accessibility channel answered.
 
-            if raised == nil, state != 0 { return true }
+            // A usable SpringBoard answer is necessary but NOT sufficient: while the
+            // "enter passcode to enable UI automation" sheet is up, SpringBoard is the
+            // foreground app, so this probe answers happily *before* the user has typed
+            // anything. Suspending on that alone is what takes the sheet away and makes
+            // the runner look like it minimises on open with no chance to type — so hold
+            // for a minimum window first, and only shorten it once a prompt was actually
+            // seen (then one extra second covers its dismissal animation).
+            let settled = Date().timeIntervalSince(started) >= (sawPrompt ? 1.0 : grace)
+            if raised == nil, state != 0, settled { return true }
 
             if !logged {
 
