@@ -5937,6 +5937,15 @@ class ActionHandler {
         return verdict
     }
 
+    /// How much of a tree the scroll fingerprint actually needs to look at.
+    ///
+    /// The question is only "did the content move", so a few hundred nodes answer
+    /// it as well as 400 do, for a fraction of the walk and the string work. This
+    /// is the "fast tree mode" — deliberately a separate budget from page_source,
+    /// which has to stay complete because callers read it.
+    private static let fingerprintMaxElements = 150
+    private static let fingerprintMaxParts = 16
+
     private func scrollFingerprint() -> String? {
         guard let bid = resolveForegroundBundleId() else { return nil }
         // Two walks per page; on a tree that isn't answering they can take
@@ -5951,7 +5960,7 @@ class ActionHandler {
         var n = 0
         var t: ObjCBool = false
         guard let body = ForegroundApp.renderBoundedSnapshot(
-                root, maxDepth: Self.defaultMaxDepth, maxElements: 400,
+                root, maxDepth: Self.defaultMaxDepth, maxElements: Self.fingerprintMaxElements,
                 visibleRect: CGRect(x: 0, y: 0, width: pointSize.width, height: pointSize.height),
                 nodesWritten: &n, truncated: &t) else { return nil }
         var parts: [String] = []
@@ -5969,7 +5978,7 @@ class ActionHandler {
                 continue
             }
             // Past the cap, only looking for the keyboard (late in the tree).
-            if parts.count >= 40 { continue }
+            if parts.count >= Self.fingerprintMaxParts { continue }
             guard let r = line.range(of: ", label: '") else { continue }
             let rest = line[r.upperBound...]
             guard let end = rest.range(of: "'") else { continue }

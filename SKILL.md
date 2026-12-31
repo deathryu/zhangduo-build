@@ -1,7 +1,7 @@
 ---
 name: ictrl-phone-control
 description: Control an iPhone over HTTP to automate real apps — tap, type, swipe, read the screen's view tree, launch apps, take screenshots. Use when the user asks to operate a phone, drive an iOS app, automate a mobile task (search a product, check an order, fill a form), or inspect what's on a device's screen. The service is 掌舵 (Zhangduo), JSON-RPC 2.0 on port 8210; requests are encrypted, so drive it with a client downloaded from the device (a static CLI needing no interpreter, or a Python one) rather than hand-written HTTP.
-skill_version: "1.98.26"
+skill_version: "1.0.32"
 ---
 
 # 掌舵 — control an iPhone over HTTP
@@ -59,18 +59,73 @@ for i in 1 2 3 4 5 6; do $I call screen_text '{"element_id":"<new screen text>"}
 
 ## Methods
 
+52 methods. `GET /schema` has the full parameter list.
+
+**Touch**
+| Method | Required | Useful optional |
+|---|---|---|
+| `tap` / `double_tap` / `long_press` | `ref`, or `x`+`y` | `duration` |
+| `swipe` | — | `direction`, `distance` (points), `velocity`, `x`, `y` |
+| `drag` | `x`+`y` …`to_x`+`to_y`, or `points[]` | `duration` |
+| `page` | — | `direction`, `distance` (screens) |
+| `gesture` | `kind` (`pinch`/`two_finger_tap`/`press_drag`) | `scale`, `duration`, `x`, `y` |
+| `scroll_until_stable` | — | `direction`, `max_scrolls` (default 4), `budget_ms` (default 4500), `stable_times`, `interval_ms` |
+
+**Finding and typing**
 | Method | Required | Useful optional |
 |---|---|---|
 | `find_element` | `element_id` (label or accessibility id) | `element_type`, `match:"contains"`, `bundle_id` |
-| `tap` / `double_tap` / `long_press` | `ref`, or `x`+`y` | `duration` |
+| `find_and_tap` | `element_id` | `element_type`, `match`, `settle` |
 | `type` | `text` | `submit`, `clear` |
-| `resolve_app` | `text` | — |
-| `launch_app` / `activate_app` / `terminate_app` | `bundle_id` | — |
-| `home` | — | — |
-| `page_source` | — | `visible_only`, `max_children`, `filter`, `bundle_id`, `enhanced` |
-| `page` | — | `direction`, `distance` (screens) |
-| `swipe` | — | `direction`, `distance` (points), `velocity`, `x`, `y` |
+| `clear_text` | — | — |
+| `wait` | `seconds` | — |
+
+**Reading**
+| Method | Required | Useful optional |
+|---|---|---|
+| `page_source` | — | `visible_only`, `max_children`, `filter`, `bundle_id`, `enhanced`, `max_depth`, `max_elements` |
+| `screen_text` | — | `element_id`, `bundle_id` (Vision OCR) |
 | `screenshot` | — | `scale`, `format`, `quality` |
+| `stream` | — | `count` (1–8), `fps`, `quality`, `scale`, `changed_only` |
+| `page_signature` | — | `bundle_id` |
+| `page_diff` | — | `baseline`, `bundle_id` |
+| `wait_change` | — | `timeout_ms`, `bundle_id` |
+| `chat_anchors` | — | `zone`, `bundle_id` |
+| `chat_messages` | — | `last`, `bundle_id` |
+
+**Apps**
+| Method | Required | Useful optional |
+|---|---|---|
+| `resolve_app` | `text` | `country` |
+| `launch_app` / `activate_app` / `terminate_app` | `bundle_id` | — |
+| `list_apps` | — | — |
+| `app_recent` | — | `limit` |
+| `app_cache` | — | `action` |
+
+**Device**
+| Method | Required | Useful optional |
+|---|---|---|
+| `device_info` | — | — |
+| `status` | — | — |
+| `home` | — | — |
+| `lock` / `unlock` / `is_locked` | — | — |
+| `set_brightness` / `get_brightness` | `value` (0…1) | — |
+| `set_idle_timer` | `enabled` | — |
+| `pasteboard_get` | — | — |
+| `cleanup` | — | — |
+| `doctor` | — | — |
+
+**Server and scripts**
+| Method | Required | Useful optional |
+|---|---|---|
+| `logs` | — | `text`, `max_elements` |
+| `reset` | — | — |
+| `config` / `config.get` / `config.set` | `key`+`value` | `reset` |
+| `stream_ticket` | — | — |
+| `script.list` | — | — |
+| `script.save` | `name`, `code` | — |
+| `script.run` | `name` or `code` | `args`, `max_calls`, `timeout_ms` |
+| `script.delete` / `script.reload` | `name` | — |
 
 The method is `type`, not `type_text`. `element_type` only filters — `element_id` is always required. `GET /schema` lists every method and parameter.
 
@@ -78,7 +133,8 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 
 ## Timeouts and recovery
 
-- The server answers a UI call after **6s** (15s for `page_source`, `screen_text`, `find_and_tap`) even if still working. UI calls run **one at a time**; a stuck one can't be cancelled, and calls behind it time out too, saying *"has NOT run yet: queued behind X"*: they will still run later, so **do not resend them**.
+- The server answers a UI call after **6s** (15s for `page_source`, `screen_text`, `find_and_tap`) even if still working. A stuck call can't be cancelled, and calls behind it time out too, saying *"has NOT run yet: queued behind X"*: they will still run later, so **do not resend them**.
+- Work is split across four lanes: **actions**, **long reads** (`page_source`, the trees, `screen_text`, `find_element`, `scroll_until_stable`, `wait_change`, signatures, `chat_*`, `stream`), **`script.run`**, and **non-UI housekeeping** (`logs`, `config`, `reset`, `list_apps`, `resolve_app`, `is_locked`). A long read no longer holds up a tap — the tap waits for the one read in progress, not for every read queued ahead of it. XCUITest still takes the main thread one call at a time, so this is shorter queueing, **not parallelism**: never assume two UI calls ran at once.
 - After two timeouts in a row, UI calls are rejected at once (the message names the stuck call). Recovery: `reset`, then poll `logs` every few seconds until it ends (typically 15–45s), then retry. `reset` can't stop a running call.
 - **Only `logs`, `config` and `reset` answer while the UI queue is stuck.** `device_info` shares the UI queue, so it's no health probe; use `logs`.
 - Client timeout ≥30s. After restarting your side, reuse the cached key and `bundle_id`s, then bring 掌舵 back with `activate_app`.
@@ -113,11 +169,29 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 - **Thin tree?** When `channel.recommended` is `ocr` (or `sparse_hint`/`viewport_warning` appears), read with `screen_text`: text plus tap points.
 - `max_elements` (default 2000, cap 4000): on `truncated:true` narrow with `filter`/`visible_only`, don't raise it.
 
+## Reading a chat
+
+Built for a conversation screen, where the tree is deep and most of it is chrome.
+
+- `chat_anchors` answers the per-turn questions in one read: send button, mic, stop, whether a reply is in flight, error text. `zone` narrows it.
+- `chat_messages` is the transcript **as a reader sees it** - newest bubbles only, each with a side - instead of you parsing frames and control types out of a hierarchy.
+- A bundled script `chat_digest` does the same in one call: `script.run{name:"chat_digest"}`.
+- Both are read-only. Use them before `page_source` on a chat screen: they cost a fraction of the tree and return what you actually wanted.
+
+## Change detection
+
+- `page_signature` hashes the hierarchy with every number blanked, so a ticking counter or a clock does not read as a change. ~0.2s once cached.
+- `page_diff` returns what appeared and what disappeared since a baseline, with the text. Cheaper and far more informative than comparing screenshots: it names the change, not just its location.
+- `wait_change` blocks **on the device** until the screen changes. Use it instead of polling with your own loop - each poll is a round trip, this is one call.
+- `stream{count, changed_only}`: 1-8 JPEG frames from one call, `changed_only` dropping byte-identical repeats.
+  **Use it as a zero-token probe**: read `count` / `skipped_unchanged` / `at_ms` / `signature` and ignore the images when all you need is "did anything move". Do not feed the frames to a model billed per image - that is what `screenshot` is for, and you rarely need either.
+
 ## Scrolling
 
 - **Long lists/feeds**: `page` moves ⅔ of a screen, no momentum. Read, page, read again; don't read with `swipe`.
 - `page` reports `moved`. **`moved:false` (`at_end:true`) means stop** (a loading page also looks unmoved: read once more if more is expected). `keyboard_closed:true`: only the keyboard closed; page again.
 - `position` says where you are; trust it only with `confidence` `estimated`/`exact`.
+- **`scroll_until_stable`** when you do not know how far to go: it scrolls one direction until the content stops moving. `max_scrolls` defaults to 4 and `budget_ms` (default 4500) caps the whole call - each step is ~1-1.5s, so more steps push it past the RPC budget. `budget_exhausted:true` means it ran out of time with content still moving: that is where you got to, not the end. Call again to continue. `at_end:true` is the real stop signal.
 
 ## Apps
 
@@ -132,6 +206,16 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 - `drag{points:[{x,y},…],duration?}` (capability `drag_path`): one finger through 2–64 points, no lift at corners. `duration` 0.1–10s (default 1), split equally; keep each segment ≥ one frame (~17ms). A repeated point holds. Not with endpoints/refs.
 - Screenshots are pixels: `point = pixel / scale`, using the **`scale` from that screenshot response** (default 2), not `device_info.screen_scale` (the panel's 3).
 - **Split view** (`split_screen`): coordinates and frames stay whole-screen points; `device_info.app_frames` has each app's window. Pass `bundle_id` to find/read/tap one side; a tap landing outside that app's window is refused.
+
+## Scripts - data, not a reinstall
+
+A script is data the runner executes; changing one is `script.save`, not a new build.
+
+- `script.list` -> installed scripts plus **what a script may call**. A script reaches the device through `zd.<method>(params)` and logs with `console.log`.
+- `script.save{name, code}` compiles before writing: a syntax error is refused at save time, so a broken script never lands.
+- `script.run{name|code, args?, max_calls?, timeout_ms?}` - inline `code` wins over a saved script; `args` arrives as the function argument.
+- `max_calls` (default 120) caps device calls per run and stops with an error, not a silent truncation.
+- **An endless loop (`while(true){}`) cannot be interrupted from outside.** It runs on its own lane now, so it no longer freezes taps and reads - but that lane stays wedged and further `script.run` calls are refused with the reason until the runner is relaunched. Everything else keeps working. Do not write unbounded loops; if a script needs a loop, bound it.
 
 ## Diagnostics
 
