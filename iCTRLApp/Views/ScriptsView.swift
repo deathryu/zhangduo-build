@@ -7,6 +7,8 @@ import SwiftUI
 /// 没有本地缓存可言——拿不到就如实说拿不到，不显示上一次的旧清单。
 struct ScriptsView: View {
     @EnvironmentObject var appState: AppState
+    /// Runner 的端口，默认 8210；用户改过就按改过的来。
+    @AppStorage("runnerPort") private var runnerPort = 8210
 
     @State private var rows: [[String: Any]] = []
     @State private var errorText: String?
@@ -93,7 +95,7 @@ struct ScriptsView: View {
             }
 
             Section {
-                Text("调用方式：script.run{\"name\":\"…\",\"route\":\"fast\"}；路线必须在脚本头注释 @routes 里声明过。")
+                Text("数据来源：Runner 的 GET /scripts（仅本机回环）。调用方式：script.run{\"name\":\"…\",\"route\":\"fast\"}；路线必须在脚本头注释 @routes 里声明过。")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -120,8 +122,13 @@ struct ScriptsView: View {
         return "—"
     }
 
+    /// 这一页的数据只有 Runner 有：`/scripts` 由 Runner 扫自己的脚本目录得出。
+    /// 主 App 的 8201 上同一个路径只会回 `runner_not_ready`（那边没有脚本运行时），
+    /// 所以直连 8210，不跟着 `appState.serverAddress` 走。
+    private var runnerHost: String { "127.0.0.1:\(runnerPort)" }
+
     private func load() async {
-        guard let url = URL(string: "http://\(appState.serverAddress)/scripts") else { return }
+        guard let url = URL(string: "http://\(runnerHost)/scripts") else { return }
         loading = true
         defer { loading = false }
         do {
@@ -135,7 +142,7 @@ struct ScriptsView: View {
             if let ok = obj["ok"] as? Bool, ok == false {
                 let code = (obj["error"] as? String) ?? "unknown"
                 errorText = code == "runner_not_ready"
-                    ? "Runner 还没准备好，稍后再试。"
+                    ? "Runner（\(runnerHost)）还没准备好读脚本目录，稍后点右上角刷新。"
                     : "Runner 回了错误：\(code)"
                 rows = []
                 return
@@ -143,7 +150,7 @@ struct ScriptsView: View {
             rows = obj["scripts"] as? [[String: Any]] ?? []
             errorText = nil
         } catch {
-            errorText = "连不上 Runner（\(appState.serverAddress)）。先在首页把服务起来。"
+            errorText = "连不上 Runner（\(runnerHost)）。先把 Runner 打开——这一页的清单只有 Runner 有，主 App 的 \(appState.serverPort) 不提供这个接口。"
             rows = []
         }
     }
