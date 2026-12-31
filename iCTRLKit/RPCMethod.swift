@@ -413,6 +413,47 @@ struct RPCMethodRegistry {
             returns: "{apps[{bundle, index, front, name?}], count, remembered, foreground_bundle?, note}"
         ),
         RPCMethodDef(
+            name: "script.list",
+            description: "What scripts are installed and what a script may call. Alias: script_list. A script is DATA, not code: it runs in JavaScriptCore (built into iOS, no extra entitlement) and can only combine the methods listed in callable — so a new flow is a new script and needs no reinstall, while a new capability still needs a new build. Bundled scripts ship inside the app; local ones live in the runner sandbox and win over a bundled script of the same name.",
+            params: [],
+            returns: "{scripts:[{name, source:local|bundled, version?, bytes, sha256}], count, local_count, bundled_count, storage, callable[], denied[], note}"
+        ),
+        RPCMethodDef(
+            name: "script.save",
+            description: "Store a script in the runner sandbox. Alias: script_save. The script is compiled before it is written, so a syntax error is rejected here instead of at run time, and it must define function run(zd, args). Overwrites a script of the same name. Takes effect on the next script.run — no reinstall, no restart.",
+            params: [
+                RPCParamDef(name: "name", type: "string", required: true, description: "A-Za-z0-9._-, 1 to 64 chars; becomes <name>.js in the sandbox"),
+                RPCParamDef(name: "code", type: "string", required: true, description: "the whole script text, max 128KB"),
+            ],
+            returns: "{saved, name, version?, bytes, sha256, path, note}"
+        ),
+        RPCMethodDef(
+            name: "script.delete",
+            description: "Delete a local script. Alias: script_delete. A bundled script cannot be deleted (it lives inside the app); deleting a local override falls back to the bundled one of the same name.",
+            params: [
+                RPCParamDef(name: "name", type: "string", required: true, description: "script name"),
+            ],
+            returns: "{deleted, name, fell_back_to_bundled, note}"
+        ),
+        RPCMethodDef(
+            name: "script.reload",
+            description: "Reset the script run counter. Alias: script_reload. Every script.run already builds a fresh JS context, so a saved script is live immediately — this is a no-op kept for callers that want an explicit handoff point.",
+            params: [],
+            returns: "{reloaded, runs_since_reload, local_count, bundled_count, note}"
+        ),
+        RPCMethodDef(
+            name: "script.run",
+            description: "Run a script. Alias: script_run. Pass either code (inline, nothing stored) or name (a local or bundled script). Inside the script, zd.<method>(params) calls the runner methods and console.log collects lines into logs. Two guards keep a runaway script from wedging the runner: max_calls caps how many device calls one run may make, timeout_ms caps wall time — both are checked at every device call, so a script that spins without calling zd is not interrupted. script.* and config.set are denied to scripts, and only the methods listed by script.list{callable} are reachable.",
+            params: [
+                RPCParamDef(name: "name", type: "string", required: false, description: "saved or bundled script name; ignored when code is given"),
+                RPCParamDef(name: "code", type: "string", required: false, description: "inline script text, wins over name"),
+                RPCParamDef(name: "args", type: "object", required: false, description: "passed to run(zd, args) as its second argument"),
+                RPCParamDef(name: "timeout_ms", type: "double", required: false, description: "wall-clock budget, default 20000, 500...120000"),
+                RPCParamDef(name: "max_calls", type: "int", required: false, description: "device-call cap, default 120, 1...600"),
+            ],
+            returns: "{ok, name, source:inline|local|bundled, version?, sha256, run, calls, logs[], result, total_ms, budget_ms}; on failure {ok:false, error, last_method, calls, logs[], hint}"
+        ),
+        RPCMethodDef(
             name: "config.get",
             description: "Read the runner's persisted config. Alias: config_get. Keys live under the UserDefaults prefix zhangduo.cfg. and survive relaunch, DDI remount and host-app restarts. Anything not explicitly set comes back as its built-in fallback.",
             params: [],
@@ -613,6 +654,7 @@ struct RPCMethodRegistry {
         "nearby_discovery",    // Bonjour over peer-to-peer Wi-Fi (AWDL) on port+1, when turned on
         "drag_path",           // drag{points:[{x,y},...]} — one finger through waypoints, no lift at corners
         "split_screen",        // split view: frames mapped to screen points, app_frames, tap{bundle_id}
+        "script_v1",           // script.list/save/delete/reload/run — scriptable flows without a reinstall
     ]
 
     static func generateSchemaDocument() -> [String: Any] {

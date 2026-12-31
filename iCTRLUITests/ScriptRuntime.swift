@@ -1,0 +1,503 @@
+import Foundation
+import JavaScriptCore
+import CryptoKit
+
+// MARK: - 脚本层（L2）
+//
+// 为什么是脚本而不是"下发二进制"：iOS 不允许 dlopen 一个不在签名里的
+// Mach-O —— AMFI 要求二进制的签名与随包的 embedded.mobileprovision 匹配，
+// 而免费证书的 profile 只有 7 天，重签一次就等于重装一次。所以"App 内升级
+// 功能"只有一条路：把可变的逻辑做成数据。脚本就是数据。
+//
+// JavaScriptCore 是系统自带框架，不需要额外 entitlement，也不用再签一次名；
+// 脚本改了立刻生效，不用重装整包。
+//
+// 边界写在白名单上：脚本只能**组合**现有 RPC 方法，加不了新能力。新增读屏
+// 逻辑、新的私有 API、性能优化仍然要发版。这是平台边界，不是实现偷懒。
+
+enum ZhangduoScriptStore {
+
+    /// 脚本里不许调的：会改服务端设置的、会把自己关掉的、以及脚本自身
+    /// （否则一个 script.run 就能无限递归下去）。
+    static let denied: Set<String> = [
+        "script.run", "script_run", "script.list", "script_list",
+        "script.save", "script_save", "script.delete", "script_delete",
+        "script.reload", "script_reload",
+        "config", "config.set", "config_set",
+    ]
+
+    /// 脚本能调的方法，bootstrap 据此生成 zd.* —— 白名单外的摸不到。
+    static let callable: [String] = [
+        "tap", "double_tap", "long_press", "swipe", "page", "page_down", "page_up",
+        "page_source", "screenshot", "stream", "find_element", "tap_element",
+        "find_and_tap", "scroll_to_element", "type", "type_text", "clear_text",
+        "drag", "wait", "home", "lock", "unlock", "is_locked", "launch_app",
+        "activate_app", "terminate_app", "app_recent", "list_apps", "resolve_app",
+        "open_url", "device_info", "status", "logs", "cleanup", "doctor",
+        "page_signature", "page_diff", "chat_anchors", "chat_messages",
+        "chat_transcript", "wait_change", "config_get", "config.get",
+        "pasteboard_get", "pasteboard_set", "set_brightness", "get_brightness",
+        "set_idle_timer", "flow_run", "flow.run", "gesture", "app_cache",
+    ]
+
+    /// 打进包里的保底脚本。换脚本这件事永远有兜底，不会把设备弄成砖。
+    static let builtin: [String: String] = [
+        "chat_digest": """
+        // @version 1.0.0
+        // chat_digest: 取最近 N 条聊天记录，一行一条
+        // 一次 chat_messages 取完，不做"读屏 + 翻页 + 再读屏"的循环。
+        function run(zd, args) {
+          var last = (args && args.last) || 5;
+          var r = zd.chat_messages({ last: last });
+          var msgs = (r && r.messages) || [];
+          var lines = [];
+          for (var i = 0; i < msgs.length; i++) {
+            var m = msgs[i] || {};
+            lines.push((m.side || '?') + ' | ' + (m.text || ''));
+          }
+          return { count: msgs.length, scanned: r && r.scanned, lines: lines };
+        }
+        """,
+
+        "anchor_report": """
+        // @version 1.0.0
+        // anchor_report: 读聊天页锚点，直接给出可读结论
+        function run(zd, args) {
+          var a = zd.chat_anchors({});
+          var state = (a && a.running) ? 'running' : ((a && a.mic) ? 'idle' : 'unknown');
+          return { state: state, anchors: a };
+        }
+        """,
+    ]
+
+    static var runs = 0
+
+    static var directory: URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        return base.appendingPathComponent("Scripts", isDirectory: true)
+    }
+
+    static func sanitize(_ raw: String) -> String? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.range(of: "^[A-Za-z0-9._-]{1,64}$", options: .regularExpression) != nil else {
+            return nil
+        }
+        return t
+    }
+
+    static func path(_ name: String) -> URL {
+        directory.appendingPathComponent("\(name).js")
+    }
+
+    /// 只认脚本头部的 // @version x.y.z，不做复杂解析。
+    static func version(_ code: String) -> String? {
+        for line in code.split(separator: "\n").prefix(8) {
+            let s = String(line)
+            guard let r = s.range(of: "@version") else { continue }
+            let tail = s[r.upperBound...].trimmingCharacters(in: .whitespaces)
+            let v = tail.split(separator: " ").first.map(String.init) ?? tail
+            if !v.isEmpty { return v }
+        }
+        return nil
+    }
+
+    static func sha(_ code: String) -> String {
+        SHA256.hash(data: Data(code.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func shortSHA(_ code: String) -> String {
+        String(sha(code).prefix(16))
+    }
+
+    static func savedNames() -> [String] {
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+            return []
+        }
+        return items.filter { $0.hasSuffix(".js") }.map { String($0.dropLast(3)) }.sorted()
+    }
+
+    /// Foundation 值 → JSONValue。布尔必须先于数字判断（NSNumber 也接受 true）。
+    static func jsonValue(_ any: Any) -> JSONValue {
+        if any is NSNull { return .null }
+        if let s = any as? String { return .string(s) }
+        if let n = any as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return .bool(n.boolValue) }
+            let d = n.doubleValue
+            if d == d.rounded(), abs(d) < 9_000_000_000_000_000 { return .int(n.intValue) }
+            return .double(d)
+        }
+        if let a = any as? [Any] { return .array(a.map { jsonValue($0) }) }
+        if let o = any as? [String: Any] { return .object(o.mapValues { jsonValue($0) }) }
+        if let o = any as? [AnyHashable: Any] {
+            var out: [String: JSONValue] = [:]
+            for (k, v) in o { out[String(describing: k)] = jsonValue(v) }
+            return .object(out)
+        }
+        return .string(String(describing: any))
+    }
+}
+
+// MARK: - RPC 方法
+
+extension ActionHandler {
+
+    /// script.list —— 装了哪些脚本、版本、来源。
+    func scriptList() -> ([String: JSONValue]?, JSONRPCError?) {
+        var rows: [JSONValue] = []
+        let fm = FileManager.default
+        for name in ZhangduoScriptStore.savedNames() {
+            let url = ZhangduoScriptStore.path(name)
+            guard let code = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? NSNumber)?.intValue ?? code.utf8.count
+            var row: [String: JSONValue] = [
+                "name": .string(name),
+                "source": .string("local"),
+                "bytes": .int(size),
+                "sha256": .string(ZhangduoScriptStore.shortSHA(code)),
+            ]
+            if let v = ZhangduoScriptStore.version(code) { row["version"] = .string(v) }
+            rows.append(.object(row))
+        }
+        for name in ZhangduoScriptStore.builtin.keys.sorted() {
+            let code = ZhangduoScriptStore.builtin[name] ?? ""
+            var row: [String: JSONValue] = [
+                "name": .string(name),
+                "source": .string("bundled"),
+                "bytes": .int(code.utf8.count),
+                "sha256": .string(ZhangduoScriptStore.shortSHA(code)),
+            ]
+            if let v = ZhangduoScriptStore.version(code) { row["version"] = .string(v) }
+            rows.append(.object(row))
+        }
+        let out: [String: JSONValue] = [
+            "scripts": .array(rows),
+            "count": .int(rows.count),
+            "local_count": .int(ZhangduoScriptStore.savedNames().count),
+            "bundled_count": .int(ZhangduoScriptStore.builtin.count),
+            "storage": .string(ZhangduoScriptStore.directory.path),
+            "callable": .array(ZhangduoScriptStore.callable.map { .string($0) }),
+            "denied": .array(ZhangduoScriptStore.denied.sorted().map { .string($0) }),
+            "note": .string(
+                "A script is data, not code: it can only combine the methods in `callable`, so changing "
+                + "a flow needs no reinstall while adding a capability still does. Save with "
+                + "script.save{name, code}, run with script.run{name}. A local script wins over a "
+                + "bundled one with the same name."),
+        ]
+        return (out, nil)
+    }
+
+    /// script.save —— 写进沙盒。写入前先编译一次，语法不过的直接拒。
+    func scriptSave(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let p = cmd.rawParams ?? [:]
+        let rawName = p["name"]?.stringValue ?? cmd.text ?? ""
+        guard let name = ZhangduoScriptStore.sanitize(rawName) else {
+            return (nil, JSONRPCError(code: -32602, message:
+                "script.save needs name matching [A-Za-z0-9._-]{1,64}.", data: nil))
+        }
+        guard let code = p["code"]?.stringValue,
+              !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (nil, JSONRPCError(code: -32602, message:
+                "script.save needs code: the whole script text as a string.", data: nil))
+        }
+        if code.utf8.count > 128 * 1024 {
+            return (nil, JSONRPCError(code: -32602, message:
+                "That script is \(code.utf8.count) bytes; the cap is 128KB.", data: nil))
+        }
+        // 语法检查：在干净的 context 里求值。只查语法，不调 run()，所以脚本
+        // 顶层的副作用不会在这里发生。
+        if let probe = JSContext() {
+            var syntaxError: String?
+            probe.exceptionHandler = { _, exc in
+                if let e = exc { syntaxError = e.toString() }
+            }
+            _ = probe.evaluateScript(code)
+            if let e = syntaxError {
+                return (nil, JSONRPCError(code: -32602, message:
+                    "The script does not compile: \(e)", data: nil))
+            }
+            let hasRun = !(probe.objectForKeyedSubscript("run")?.isUndefined ?? true)
+            let hasMain = !(probe.objectForKeyedSubscript("main")?.isUndefined ?? true)
+            if !hasRun && !hasMain {
+                return (nil, JSONRPCError(code: -32602, message:
+                    "The script must define function run(zd, args) (or main).", data: nil))
+            }
+        }
+        do {
+            try FileManager.default.createDirectory(at: ZhangduoScriptStore.directory,
+                                                    withIntermediateDirectories: true)
+        } catch {
+            return (nil, .serverError("Could not create the script directory: \(error.localizedDescription)"))
+        }
+        let url = ZhangduoScriptStore.path(name)
+        do {
+            try code.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            return (nil, .serverError("Could not write \(url.path): \(error.localizedDescription)"))
+        }
+        iCTRLUITests.logBuffer.append("📜 script.save \(name) (\(code.utf8.count) B)")
+        var out: [String: JSONValue] = [
+            "saved": .bool(true),
+            "name": .string(name),
+            "bytes": .int(code.utf8.count),
+            "sha256": .string(ZhangduoScriptStore.shortSHA(code)),
+            "path": .string(url.path),
+        ]
+        if let v = ZhangduoScriptStore.version(code) { out["version"] = .string(v) }
+        out["note"] = .string("Takes effect on the next script.run — no reinstall, no restart.")
+        return (out, nil)
+    }
+
+    /// script.delete —— 删本地脚本。内置的删不掉，只能被同名本地脚本遮住。
+    func scriptDelete(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let p = cmd.rawParams ?? [:]
+        let rawName = p["name"]?.stringValue ?? cmd.text ?? ""
+        guard let name = ZhangduoScriptStore.sanitize(rawName) else {
+            return (nil, JSONRPCError(code: -32602, message: "script.delete needs name.", data: nil))
+        }
+        let url = ZhangduoScriptStore.path(name)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            let bundled = ZhangduoScriptStore.builtin[name] != nil
+            return (nil, JSONRPCError(code: -32602, message: bundled
+                ? "'\(name)' is a bundled script and cannot be deleted — it lives inside the app. Save a local script of the same name to override it."
+                : "'\(name)' is not installed. script.list shows what is.", data: nil))
+        }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            return (nil, .serverError("Could not delete \(url.path): \(error.localizedDescription)"))
+        }
+        iCTRLUITests.logBuffer.append("🗑️ script.delete \(name)")
+        let fellBack = ZhangduoScriptStore.builtin[name] != nil
+        return ([
+            "deleted": .bool(true),
+            "name": .string(name),
+            "fell_back_to_bundled": .bool(fellBack),
+            "note": .string(fellBack
+                ? "The bundled version of this name is active again."
+                : "Gone — script.list no longer shows it."),
+        ], nil)
+    }
+
+    /// script.reload —— 每次 run 都是新建 context，所以这里只清计数。
+    func scriptReload() -> ([String: JSONValue]?, JSONRPCError?) {
+        ZhangduoScriptStore.runs = 0
+        iCTRLUITests.logBuffer.append("🔄 script.reload")
+        return ([
+            "reloaded": .bool(true),
+            "runs_since_reload": .int(0),
+            "local_count": .int(ZhangduoScriptStore.savedNames().count),
+            "bundled_count": .int(ZhangduoScriptStore.builtin.count),
+            "note": .string(
+                "Every script.run already builds a fresh JS context, so a saved script is live "
+                + "immediately. This call clears the run counter and is otherwise a no-op."),
+        ], nil)
+    }
+
+    /// script.run —— 内联 code 优先，其次本地脚本，最后内置脚本。
+    func scriptRun(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = Date().timeIntervalSinceReferenceDate
+        let p = cmd.rawParams ?? [:]
+        let inlineRaw = p["code"]?.stringValue ?? ""
+        let inline = inlineRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requested = p["name"]?.stringValue ?? cmd.text ?? ""
+        let timeoutMs = min(max(p["timeout_ms"]?.doubleValue ?? 20_000, 500), 120_000)
+        let maxCalls = min(max(p["max_calls"]?.intValue ?? 120, 1), 600)
+
+        var code: String
+        var source = "inline"
+        var name = "(inline)"
+        if !inline.isEmpty {
+            code = inlineRaw
+        } else {
+            guard let clean = ZhangduoScriptStore.sanitize(requested) else {
+                return (nil, JSONRPCError(code: -32602, message:
+                    "script.run needs either code:\"...\" or name:\"<saved or bundled script>\". "
+                    + "script.list shows the names.", data: nil))
+            }
+            name = clean
+            if let saved = try? String(contentsOf: ZhangduoScriptStore.path(clean), encoding: .utf8) {
+                code = saved
+                source = "local"
+            } else if let built = ZhangduoScriptStore.builtin[clean] {
+                code = built
+                source = "bundled"
+            } else {
+                return (nil, JSONRPCError(code: -32602, message:
+                    "No script named '\(clean)'. script.list shows what is installed.", data: nil))
+            }
+        }
+
+        ZhangduoScriptStore.runs += 1
+        let runNo = ZhangduoScriptStore.runs
+
+        guard let ctx = JSContext() else {
+            return (nil, .serverError("JavaScriptCore refused to start a context."))
+        }
+        var jsError: String?
+        ctx.exceptionHandler = { _, exc in
+            if let e = exc { jsError = e.toString() ?? "unknown JavaScript error" }
+        }
+
+        // 调用计数与截止时间都卡在桥接上：脚本的耗时基本都在设备调用里，
+        // 每次调用前检查一次就够，不需要额外的看门狗线程。
+        var calls = 0
+        var lastMethod = ""
+
+        let bridge: @convention(block) (String, JSValue) -> JSValue = { method, params in
+            calls += 1
+            lastMethod = method
+            if calls > maxCalls {
+                ctx.exception = JSValue(newErrorFromMessage:
+                    "script stopped after \(maxCalls) device calls (raise max_calls if this is intended)",
+                    in: ctx)
+                return JSValue(undefinedIn: ctx) ?? JSValue()
+            }
+            let elapsed = (Date().timeIntervalSinceReferenceDate - t0) * 1000
+            if elapsed > timeoutMs {
+                ctx.exception = JSValue(newErrorFromMessage:
+                    "script stopped: \(Int(elapsed))ms spent, past the \(Int(timeoutMs))ms budget "
+                    + "(raise timeout_ms if this is intended)", in: ctx)
+                return JSValue(undefinedIn: ctx) ?? JSValue()
+            }
+            if ZhangduoScriptStore.denied.contains(method) {
+                ctx.exception = JSValue(newErrorFromMessage:
+                    "\(method) is not available to scripts", in: ctx)
+                return JSValue(undefinedIn: ctx) ?? JSValue()
+            }
+            guard ZhangduoScriptStore.callable.contains(method) else {
+                ctx.exception = JSValue(newErrorFromMessage:
+                    "unknown method '\(method)' — script.list lists what a script may call", in: ctx)
+                return JSValue(undefinedIn: ctx) ?? JSValue()
+            }
+            var dict: [String: JSONValue] = [:]
+            if !params.isUndefined, !params.isNull, let d = params.toDictionary() {
+                for (k, v) in d { dict[String(describing: k)] = ZhangduoScriptStore.jsonValue(v) }
+            }
+            let (out, err) = self.dispatch(method: method, params: dict.isEmpty ? nil : dict)
+            if let err = err {
+                ctx.exception = JSValue(newErrorFromMessage: "\(method): \(err.message)", in: ctx)
+                return JSValue(undefinedIn: ctx) ?? JSValue()
+            }
+            guard let out = out else { return JSValue(nullIn: ctx) ?? JSValue() }
+            var any: [String: Any] = [:]
+            for (k, v) in out { any[k] = v.toAny() }
+            return JSValue(object: any, in: ctx) ?? JSValue()
+        }
+        ctx.setObject(unsafeBitCast(bridge, to: AnyObject.self),
+                      forKeyedSubscript: "__zd" as NSString)
+
+        // zd 按白名单现生成，脚本摸不到名单外的方法。
+        let namesJSON = "[" + ZhangduoScriptStore.callable.map { "\"\($0)\"" }.joined(separator: ",") + "]"
+        let bootstrap = """
+        var __out = [];
+        function __log() {
+          var a = [];
+          for (var i = 0; i < arguments.length; i++) {
+            var v = arguments[i];
+            a.push(typeof v === 'string' ? v : JSON.stringify(v));
+          }
+          __out.push(a.join(' '));
+        }
+        var console = { log: __log, info: __log, warn: __log, error: __log, debug: __log };
+        var zd = {};
+        var __names = \(namesJSON);
+        for (var i = 0; i < __names.length; i++) {
+          (function (n) {
+            var fn = function (params) { return __zd(n, params); };
+            zd[n] = fn;
+            var alias = n.replace(/\\./g, '_');
+            if (!zd[alias]) { zd[alias] = fn; }
+          })(__names[i]);
+        }
+        zd.log = __log;
+        """
+        _ = ctx.evaluateScript(bootstrap)
+        if let e = jsError {
+            return (nil, .serverError("Script runtime did not start: \(e)"))
+        }
+
+        _ = ctx.evaluateScript(code)
+        if let e = jsError {
+            return (scriptFailure(name: name, source: source, code: code, error: e,
+                                  logs: [], calls: calls, lastMethod: lastMethod,
+                                  t0: t0, runNo: runNo), nil)
+        }
+
+        var entry = ctx.objectForKeyedSubscript("run")
+        if entry == nil || (entry?.isUndefined ?? true) {
+            entry = ctx.objectForKeyedSubscript("main")
+        }
+        guard let fn = entry, !fn.isUndefined else {
+            return (nil, JSONRPCError(code: -32602, message:
+                "The script must define function run(zd, args).", data: nil))
+        }
+
+        let rawArgs: Any = p["args"]?.toAny() ?? [String: Any]()
+        let argsValue = JSValue(object: rawArgs, in: ctx) ?? JSValue()
+        let zdObject = ctx.objectForKeyedSubscript("zd") ?? JSValue()
+        let result = fn.call(withArguments: [zdObject, argsValue])
+        let logs = (ctx.objectForKeyedSubscript("__out")?.toArray() as? [Any])?
+            .map { String(describing: $0) } ?? []
+
+        if let e = jsError {
+            return (scriptFailure(name: name, source: source, code: code, error: e,
+                                  logs: logs, calls: calls, lastMethod: lastMethod,
+                                  t0: t0, runNo: runNo), nil)
+        }
+
+        let totalMs = ((Date().timeIntervalSinceReferenceDate - t0) * 1000).rounded()
+        iCTRLUITests.logBuffer.append(
+            "📜 script.run \(name) [\(source)] calls=\(calls) \(Int(totalMs))ms")
+
+        var out: [String: JSONValue] = [
+            "ok": .bool(true),
+            "name": .string(name),
+            "source": .string(source),
+            "run": .int(runNo),
+            "calls": .int(calls),
+            "logs": .array(logs.map { .string($0) }),
+            "total_ms": .double(totalMs),
+            "budget_ms": .double(timeoutMs),
+            "sha256": .string(ZhangduoScriptStore.shortSHA(code)),
+        ]
+        if let v = ZhangduoScriptStore.version(code) { out["version"] = .string(v) }
+        if let r = result, !r.isUndefined {
+            if let any = r.toObject() { out["result"] = ZhangduoScriptStore.jsonValue(any) }
+            else if let s = r.toString() { out["result"] = .string(s) }
+            else { out["result"] = .null }
+        } else {
+            out["result"] = .null
+        }
+        return (out, nil)
+    }
+
+    /// 脚本失败也要给足定位信息：错误、打到第几次调用、脚本自己的日志——
+    /// 否则"脚本挂了"就只是一句话，没法查。
+    private func scriptFailure(name: String, source: String, code: String, error: String,
+                               logs: [Any], calls: Int, lastMethod: String,
+                               t0: TimeInterval, runNo: Int) -> [String: JSONValue] {
+        let totalMs = ((Date().timeIntervalSinceReferenceDate - t0) * 1000).rounded()
+        iCTRLUITests.logBuffer.append("📜 ✗ script.run \(name) \(error.prefix(120))")
+        var out: [String: JSONValue] = [
+            "ok": .bool(false),
+            "name": .string(name),
+            "source": .string(source),
+            "run": .int(runNo),
+            "error": .string(error),
+            "calls": .int(calls),
+            "last_method": .string(lastMethod),
+            "logs": .array(logs.map { .string(String(describing: $0)) }),
+            "total_ms": .double(totalMs),
+            "sha256": .string(ZhangduoScriptStore.shortSHA(code)),
+            "hint": .string(
+                "The script threw. last_method is the device call it was in — narrow it down by "
+                + "running a shorter snippet through script.run{code}. A saved script is not modified "
+                + "by a failure; the next run reads the same file."),
+        ]
+        if let v = ZhangduoScriptStore.version(code) { out["version"] = .string(v) }
+        return out
+    }
+}

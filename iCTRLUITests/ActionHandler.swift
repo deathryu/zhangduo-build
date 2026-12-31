@@ -1826,6 +1826,16 @@ class ActionHandler {
             return chatMessages(cmd)
         case "wait_change", "wait_for_change":
             return waitChange(cmd)
+        case "script.list", "script_list":
+            return scriptList()
+        case "script.save", "script_save":
+            return scriptSave(cmd)
+        case "script.delete", "script_delete":
+            return scriptDelete(cmd)
+        case "script.reload", "script_reload":
+            return scriptReload()
+        case "script.run", "script_run":
+            return scriptRun(cmd)
         default:
             return (nil, Self.unknownMethodError(method))
         }
@@ -1849,6 +1859,9 @@ class ActionHandler {
         "gesture", "cleanup", "doctor", "app_cache",
         "page_signature", "page_diff", "chat_anchors",
         "chat_messages", "chat_transcript", "wait_change", "wait_for_change",
+        "script.list", "script_list", "script.save", "script_save",
+        "script.delete", "script_delete", "script.reload", "script_reload",
+        "script.run", "script_run",
     ]
 
     /// Unknown method → name the closest matches and point at /schema, so a caller
