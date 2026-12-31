@@ -748,7 +748,9 @@ extension ActionHandler {
                 }
                 askedForParams = true
                 var ask: [String: Any] = [:]
-                if !params.isUndefined, !params.isNull, let d = params.toDictionary() { ask = d }
+                if !params.isUndefined, !params.isNull, let d = params.toDictionary() {
+                    for (k, v) in d { ask[String(describing: k)] = v }
+                }
                 let encoded = (try? JSONSerialization.data(withJSONObject: ask, options: [.sortedKeys]))
                     .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 ctx.exception = JSValue(newErrorFromMessage: "__NEED_PARAMS__" + encoded, in: ctx)
