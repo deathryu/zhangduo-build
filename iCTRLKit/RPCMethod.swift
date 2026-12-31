@@ -510,15 +510,16 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "scroll_until_stable",
-            description: "Scroll in one direction until the content stops moving, then report how many scrolls it took. Replaces blind repeated swiping when reading a long transcript: each step compares the content fingerprint before and after (the same moved/at_end check 'scroll' reports as moved/at_end) and stops on the first step that moves nothing, or at max_scrolls. Aliases: scroll_until. NOTE: this moves the screen; nothing is modified and scrolling back the same number of steps restores the position. stable:true means the screen stopped changing, not that a scroll bar hit the bottom - if the page was still loading, read again before concluding.",
+            description: "Scroll in one direction until the content stops moving, then report how many scrolls it took. Replaces blind repeated swiping when reading a long transcript: each step compares the content fingerprint before and after (the same moved/at_end check 'scroll' reports as moved/at_end) and stops on the first step that moves nothing, at max_scrolls (default 4), or when budget_ms (default 4500) runs out. Aliases: scroll_until. NOTE: this moves the screen; nothing is modified and scrolling back the same number of steps restores the position. stable:true means the screen stopped changing, not that a scroll bar hit the bottom - if the page was still loading, read again before concluding.",
             params: [
                 RPCParamDef(name: "direction", type: "string", required: false, description: "up/down/left/right, default up. Direction is the FINGER movement, so 'up' reveals content below - that is how a transcript moves toward its newest messages."),
-                RPCParamDef(name: "max_scrolls", type: "number", required: false, description: "stop after this many scrolls, default 8, 1...30"),
+                RPCParamDef(name: "max_scrolls", type: "number", required: false, description: "stop after this many scrolls, default 4, 1...30. Each step costs ~1.5s (a tree read plus the swipe settle), so more steps means a longer call"),
                 RPCParamDef(name: "interval_ms", type: "number", required: false, description: "settle gap after each scroll, default 300, 200...2000. Below 200, content that is still rendering reads as stable."),
                 RPCParamDef(name: "stable_times", type: "number", required: false, description: "consecutive no-move steps needed before deciding, default 2, 1...4"),
+                RPCParamDef(name: "budget_ms", type: "number", required: false, description: "wall-clock ceiling for the whole loop, default 4500, 1000...60000. It runs out before max_scrolls on a lazily-rendering page, which never reports stable; the reply then carries budget_exhausted:true and stops cleanly instead of overrunning the RPC timeout. Call again to continue from where it stopped."),
                 RPCParamDef(name: "fast", type: "boolean", required: false, description: "synthesized gesture (default true); false uses XCTest's native swipe when synthesis does not land"),
             ],
-            returns: "{stable, scrolls, direction, max_scrolls, motion_check, signature, elapsed_ms, position?, at_end?, note?} - motion_check:\"unavailable\" means the tree could not be read, so stability was not actually verified"
+            returns: "{stable, scrolls, direction, max_scrolls, motion_check, signature, elapsed_ms, budget_ms, position?, at_end?, budget_exhausted?, note?} - motion_check:\"unavailable\" means the tree could not be read, so stability was not actually verified"
         ),
     ]
 

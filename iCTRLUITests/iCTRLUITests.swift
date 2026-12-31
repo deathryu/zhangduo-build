@@ -1102,6 +1102,42 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         uiHealthLock.unlock()
     }
 
+    private func setScriptInFlight(_ method: String?) {
+        uiHealthLock.lock()
+        scriptInFlight = method.map { ($0, ProcessInfo.processInfo.systemUptime) }
+        uiHealthLock.unlock()
+    }
+
+    /// Why a new script run is refused right now, or nil when the lane is healthy.
+    private func scriptWedgedMessage() -> String? {
+        uiHealthLock.lock()
+        defer { uiHealthLock.unlock() }
+        guard let since = scriptWedgedSince else { return nil }
+        let secs = Int(ProcessInfo.processInfo.systemUptime - since)
+        return "script.run is unavailable: a previous script has been running for \(secs)s without returning "
+             + "(an endless loop such as while(true){} cannot be interrupted from outside). It still holds the "
+             + "script lane, so a new run would never start. Every other method keeps working — relaunch the "
+             + "runner to get the script lane back."
+    }
+
+    private func markScriptWedged() {
+        uiHealthLock.lock()
+        let isNew = scriptWedgedSince == nil
+        if isNew { scriptWedgedSince = ProcessInfo.processInfo.systemUptime }
+        uiHealthLock.unlock()
+        if isNew {
+            Self.logBuffer.append("⛔️ script lane wedged — script.run refused until the runner restarts")
+        }
+    }
+
+    private func clearScriptWedged() {
+        uiHealthLock.lock()
+        let had = scriptWedgedSince != nil
+        scriptWedgedSince = nil
+        uiHealthLock.unlock()
+        if had { Self.logBuffer.append("✅ script lane recovered") }
+    }
+
     /// Whatever currently holds the main thread, so a timeout can name it. The
     /// action lane is checked first: when a tap is waiting, the tap is what the
     /// caller asked about.
@@ -1180,11 +1216,30 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// call on the main thread at a time, in order.
     private let slowReadQueue = DispatchQueue(label: "com.deathryu.zhangduo.rpc.slowread")
 
+    /// `script.run` gets its own serial lane, and its own hard abandonment point.
+    ///
+    /// A script is arbitrary JavaScript, so `while(true){}` never returns to the
+    /// bridge — no in-script budget check can stop it. Sharing `rpcQueue` meant one
+    /// bad script froze every tap and every page_source behind it permanently: the
+    /// port stayed up, nothing answered, and only relaunching the runner helped.
+    ///
+    /// On its own lane the same script blocks only itself. The watchdog still
+    /// answers the caller, and `scriptWedgedSince` then refuses new runs instead of
+    /// stacking them behind a task that will never end. Everything else stays live.
+    private let scriptQueue = DispatchQueue(label: "com.deathryu.zhangduo.rpc.script")
+
     /// The long read currently holding `slowReadQueue`, so a timeout on the action
     /// lane can say whether a read was in progress and for how long. Kept apart
     /// from `uiInFlight` on purpose: the two lanes can each have their own call in
     /// flight, and collapsing them would make a post-mortem blame the wrong one.
     private var slowReadInFlight: (method: String, since: TimeInterval)?
+
+    /// The script run currently on the script lane, if any.
+    private var scriptInFlight: (method: String, since: TimeInterval)?
+    /// Set when a run outlives its budget: the JS thread is still spinning and
+    /// cannot be killed, so the lane will never drain. Refusing new runs is the
+    /// only honest answer left — see `scriptQueue`.
+    private var scriptWedgedSince: TimeInterval?
 
     /// Hard ceiling for a single RPC before we report failure to the client. With
     /// quiescence disabled + fast defaults, real actions finish well under 1s, so
@@ -1274,11 +1329,22 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
             // Non-UI methods take their own lane so diagnosis and recovery stay
             // available while the serial UI queue is wedged.
             let isUIMethod = !Self.nonUIMethods.contains(method)
-            // Three lanes: diagnosis/recovery, long reads, and actions. A long read
-            // must not hold the queue an action waits in — see `slowReadMethods`.
+            // Four lanes: diagnosis/recovery, long reads, scripts, and actions. Each
+            // exists so one lane's failure can't take the others down — see the
+            // comments on `slowReadMethods` and `scriptQueue`.
             let isSlowRead = Self.slowReadMethods.contains(method)
+            let isScriptRun = method == "script.run" || method == "script_run"
             let queue: DispatchQueue = !isUIMethod ? self.nonUIQueue
-                : (isSlowRead ? self.slowReadQueue : self.rpcQueue)
+                : (isSlowRead ? self.slowReadQueue
+                   : (isScriptRun ? self.scriptQueue : self.rpcQueue))
+
+            // A script that never returned still owns the lane. Answering at once
+            // with the reason beats queueing a run that can't start.
+            if isScriptRun, let wedged = self.scriptWedgedMessage() {
+                Self.logBuffer.append("⛔️ \(method) rejected — script lane wedged")
+                completion(nil, .serverError(wedged))
+                return
+            }
             // Read-only polls (a log viewer pulling `logs`, a client list
             // re-reading `config`) would otherwise fill the very log being
             // read with their own request lines. They still count in timing
@@ -1311,7 +1377,13 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 var result: ([String: JSONValue]?, JSONRPCError?) = (nil, .internalError)
                 started.set(true)
                 if isUIMethod {
-                    if isSlowRead { self.setSlowReadInFlight(method) } else { self.setUIInFlight(method) }
+                    if isSlowRead {
+                        self.setSlowReadInFlight(method)
+                    } else if isScriptRun {
+                        self.setScriptInFlight(method)
+                    } else {
+                        self.setUIInFlight(method)
+                    }
                 }
 
                 // Log the request WITH key params BEFORE running it, so if this
@@ -1357,10 +1429,19 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 // Completing at all proves the UI channel is alive, even if the
                 // action itself failed (element not found is a healthy answer).
                 if isUIMethod {
-                    if isSlowRead { self.setSlowReadInFlight(nil) } else { self.setUIInFlight(nil) }
-                    // Both lanes prove the main thread answers, so both clear the
+                    if isSlowRead {
+                        self.setSlowReadInFlight(nil)
+                    } else if isScriptRun {
+                        self.setScriptInFlight(nil)
+                        // A script that returned proves the lane drained, so a
+                        // previous wedge is over even if the watchdog had called it.
+                        self.clearScriptWedged()
+                    } else {
+                        self.setUIInFlight(nil)
+                    }
+                    // Every lane proves the main thread answers, so all clear the
                     // streak; only the action lane should announce recovery.
-                    self.noteUISuccess(silent: isSlowRead)
+                    self.noteUISuccess(silent: isSlowRead || isScriptRun)
                 }
                 if let err = result.1 { Self.logBuffer.append("← ERR \(method): \(err.message)") }
                 done.signal()
@@ -1386,6 +1467,9 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                         return
                     }
                     Self.logBuffer.append("⏱ TIMEOUT \(method) (>\(Int(budget))s) — still running in background")
+                    // An over-budget script is not slow, it is stuck: the lane will
+                    // never drain, so stop accepting runs on it.
+                    if isScriptRun { self.markScriptWedged() }
                     // A slow read timing out is latency, not an unhealthy UI
                     // channel: reads sit on their own lane now, so tripping the
                     // breaker on one would reject the very taps that no longer

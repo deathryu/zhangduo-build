@@ -9314,8 +9314,16 @@ class ActionHandler {
                     "Note: direction is the finger movement: 'up' reveals content below.",
                 data: nil))
         }
-        let maxScrolls = Int(min(max(p["max_scrolls"]?.doubleValue ?? 8, 1), 30))
+        // Four, not eight. Audited at 1.5-2s per step (two tree reads + the swipe
+        // settle), so eight steps overran the 6s RPC budget every time — and a
+        // method that always times out is worse than one that admits where it got
+        // to. Callers that genuinely need more raise max_scrolls, or call again.
+        let maxScrolls = Int(min(max(p["max_scrolls"]?.doubleValue ?? 4, 1), 30))
         let intervalMs = min(max(p["interval_ms"]?.doubleValue ?? 300, 200), 2000)
+        // Hard ceiling on the whole loop, independent of max_scrolls. A page that
+        // renders lazily moves on every step and never reports stable, so the loop
+        // has to run out of time rather than out of steps.
+        let budgetMs = min(max(p["budget_ms"]?.doubleValue ?? 4500, 1000), 60_000)
         let needStable = Int(min(max(p["stable_times"]?.doubleValue ?? 2, 1), 4))
         let fast = cmd.fast != false
 
@@ -9341,9 +9349,15 @@ class ActionHandler {
         var signature = ""
         var position: JSONValue?
         var motion = "unavailable"
+        var budgetExhausted = false
+        // The previous step already read the tree after swiping; nothing between
+        // two steps changes the screen except our own swipe, so that reading is
+        // this step's `before`. Halves the tree reads, which is where the time goes.
+        var carriedFingerprint: String?
 
         while scrolls < maxScrolls {
-            let before = scrollFingerprint()
+            if (nowMonotonic - t0) * 1000 >= budgetMs { budgetExhausted = true; break }
+            let before = carriedFingerprint ?? scrollFingerprint()
             if fast {
                 let r = fastHandler.fastSwipe(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: 0.3)
                 if r.1 != nil {
@@ -9364,6 +9378,7 @@ class ActionHandler {
             }
             usleep(useconds_t(intervalMs * 1000))
             let after = scrollFingerprint()
+            carriedFingerprint = after
             scrolls += 1
             if let a = after { signature = a }
             let outcome = scrollOutcome(before: before, after: after)
@@ -9386,9 +9401,13 @@ class ActionHandler {
             "motion_check": .string(motion),
             "signature": .string(signature),
             "elapsed_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+            "budget_ms": .int(Int(budgetMs)),
         ]
         if let position = position { out["position"] = position }
-        if !moved {
+        if budgetExhausted {
+            out["budget_exhausted"] = .bool(true)
+            out["note"] = .string("Stopped after \(scrolls) scroll(s) with \(Int(budgetMs))ms of budget spent: the content was still moving. This is where it got to, not a claim about the end of the page. Call again to continue from here — the position is already reflected in the next page_source.")
+        } else if !moved {
             out["at_end"] = .bool(true)
             out["note"] = .string("Content stopped moving after \(scrolls) scroll(s): you are at the end in this direction. A stable signature means the screen stopped changing, not that a scroll bar hit the bottom; if the page was still loading, read again before concluding.")
         } else if scrolls >= maxScrolls {
