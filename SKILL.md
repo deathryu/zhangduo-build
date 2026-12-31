@@ -62,7 +62,6 @@ for i in 1 2 3 4 5 6; do $I call screen_text '{"element_id":"<new screen text>"}
 | Method | Required | Useful optional |
 |---|---|---|
 | `find_element` | `element_id` (label or accessibility id) | `element_type`, `match:"contains"`, `bundle_id` |
-| `scroll_to_element` | `element_id` | `element_type`, `match`, `direction`, `distance` |
 | `tap` / `double_tap` / `long_press` | `ref`, or `x`+`y` | `duration` |
 | `type` | `text` | `submit`, `clear` |
 | `resolve_app` | `text` | — |
@@ -79,7 +78,7 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 
 ## Timeouts and recovery
 
-- The server answers a UI call after **6s** (15s for `page_source`, `screen_text`, `tap_element`, `find_and_tap`) even if still working. UI calls run **one at a time**; a stuck one can't be cancelled, and calls behind it time out too, saying *"has NOT run yet: queued behind X"*: they will still run later, so **do not resend them**.
+- The server answers a UI call after **6s** (15s for `page_source`, `screen_text`, `find_and_tap`) even if still working. UI calls run **one at a time**; a stuck one can't be cancelled, and calls behind it time out too, saying *"has NOT run yet: queued behind X"*: they will still run later, so **do not resend them**.
 - After two timeouts in a row, UI calls are rejected at once (the message names the stuck call). Recovery: `reset`, then poll `logs` every few seconds until it ends (typically 15–45s), then retry. `reset` can't stop a running call.
 - **Only `logs`, `config` and `reset` answer while the UI queue is stuck.** `device_info` shares the UI queue, so it's no health probe; use `logs`.
 - Client timeout ≥30s. After restarting your side, reuse the cached key and `bundle_id`s, then bring 掌舵 back with `activate_app`.
@@ -88,7 +87,7 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 
 - `find_element` matches exact label → accessibility id → value → (with `match:"contains"`) substring. **An element in view always beats an off-screen one**: a calendar holds "25" in three months. The result has `visibility` (`in_view`/`partial`/`offscreen`), and when several matched, `alternatives[]` + `match_count`.
 - A `ref` re-resolves the live element at tap time. If its app went to the background (system sheet, another app), the tap is refused at once: *"belongs to X, which is now in the background"*.
-- **Off-screen** → loop `page{direction}` → `find_element` until `in_view`; `moved:false` = the end, it isn't there. `scroll_to_element` is slower (~1.3s a step): only for a target `find_element` called `offscreen`. Its **"NOT anywhere in this view"** = not on this screen at all: stop scrolling.
+- **Off-screen** → loop `page{direction}` → `find_element` until `in_view`; `moved:false` = the end, it isn't there. Paging is the only way to reach an off-screen element: there is no scroll-to-element shortcut.
 - **Text on screen ≠ accessibility label** (common). Copy the label from `page_source`, or use `match:"contains"`. An accessibility `identifier` shown in `page_source` is the most stable `element_id` of all. Duplicate labels → add `element_type`.
 - **Nothing matches but you can see it** → a custom control with no label (the failure lists what *is* on screen). Take its frame from `page_source` and `tap{x,y}`.
 - A coordinate `tap` returns `hit` (the element under the point, sampled before tapping) or `hit_warning` (nothing labelled there: likely empty space). `covering_layer:true`: a dialog/login layer covers the point and got the tap.

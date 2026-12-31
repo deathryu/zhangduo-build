@@ -3,6 +3,11 @@ import UserNotifications
 import UIKit
 import Network
 
+/// One screen frame: the bitmap, plus the JPEG it was decoded from when the
+/// fast capture path produced one. Callers compare `jpeg` bytes to skip frames
+/// that did not change without paying for a decode + encode.
+typealias ScreenFrame = (image: UIImage, jpeg: Data?)
+
 final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     private var server: JSONRPCServer?
     private var app: XCUIApplication!
@@ -11,9 +16,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// Notification id of the pairing request awaiting an answer (at most one).
     private var currentAuthRequestID: String?
     private let authLock = NSLock()
-    /// Live per-connection video streamers, retained while streaming.
-    private var videoStreamers: Set<VideoStreamer> = []
-    private let videoStreamersLock = NSLock()
 
     static let authCategoryID = "AUTH_REQUEST"
     static let allowActionID = "AUTH_ALLOW"
@@ -223,26 +225,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         return nil
     }
 
-    /// nil = not tried yet, true = the JPEG capture works off the main thread.
-    private static var offMainCaptureWorks: Bool?
-
-    /// A stream frame captured on the caller's thread, so it does not queue
-    /// behind an action holding the main thread (a drag blocks it for its
-    /// whole duration, which froze the stream for as long). Tried once the
-    /// capture path has been probed on the main thread; an exception or a
-    /// missing frame turns it off for good.
-    static func offMainFrame() -> VideoBroadcaster.Frame? {
-        guard jpegCaptureAvailable != nil, offMainCaptureWorks != false else { return nil }
-        var img: VideoBroadcaster.Frame?
-        let raised = ObjCException.catching { img = captureFrameAndJPEG() }
-        if offMainCaptureWorks == nil || img == nil {
-            offMainCaptureWorks = img != nil
-            logBuffer.append(img != nil ? "📷 stream capture runs off the main thread"
-                                        : "📷 off-main capture failed (\(raised ?? "no frame")) — stream captures on the main thread")
-        }
-        return img
-    }
-
     /// One screen frame, cheapest path first: a JPEG the capture side
     /// compressed for us, else the bitmap without the PNG round-trip, else the
     /// public API. Main thread only. Shared by the video stream and the
@@ -254,7 +236,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// `captureFrame`, plus the JPEG the frame was decoded from when the fast
     /// path produced one: the stream compares those bytes to skip a frame
     /// that hasn't changed before paying for its decode and encode.
-    static func captureFrameAndJPEG() -> VideoBroadcaster.Frame? {
+    static func captureFrameAndJPEG() -> ScreenFrame? {
         // Fast path: ask the capture side to hand back a JPEG. The
         // default `screenshot()` produces a full-resolution bitmap
         // (~6 MB at 828x1792) that we then copy again; capture and
@@ -1006,10 +988,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// runs directly on the RPC queue — no main-thread hop, so it can't be delayed
     /// by (or delay) a slow UI action.
     private static let mainThreadMethods: Set<String> = [
-        "tap", "double_tap", "long_press", "swipe", "scroll", "drag",
-        "page", "page_down", "page_up", "collect",
+        "tap", "double_tap", "long_press", "swipe", "drag",
+        "page", "page_down", "page_up",
         "type", "clear_text", "screenshot", "page_source", "view_tree", "ui_tree",
-        "scroll_to_element", "scroll_to", "find_element", "tap_element", "find_and_tap",
+        "scroll_to", "find_element", "find_and_tap",
         "launch_app", "activate_app", "terminate_app",
         "home", "lock", "unlock",
         // device_info reads app.frame to report the coordinate space. That is an
@@ -1180,7 +1162,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     // type: a field that rejects key events is typed again on the on-screen
     // keys, a tap per letter plus the candidate picks; and a false timeout
     // there invites a retry that enters the text twice.
-    private static let extendedTimeoutMethods: Set<String> = ["page_source", "find_and_tap", "tap_element", "collect", "screen_text", "type"]
+    private static let extendedTimeoutMethods: Set<String> = ["page_source", "find_and_tap", "screen_text", "type"]
     private static let extendedRpcTimeout: TimeInterval = 15
 
     private static func rpcBudget(for method: String, params: [String: JSONValue]? = nil) -> TimeInterval {
@@ -1355,44 +1337,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // Persisted-log endpoints (crash recovery — survive process restarts).
         srv.onLogFilesRequest = { Self.logBuffer.listLogFiles() }
         srv.onLogHistoryRequest = { Self.logBuffer.readLogFile(date: $0) }
-        // Live video: shared encoder grabs the current screen via XCUIScreen.
-        // Pipe VideoBroadcaster's internal events into the shared log buffer
-        // so `GET /logs` shows encoder start/stop/failure alongside RPC calls.
-        VideoBroadcaster.onLog = { msg in Self.logBuffer.append(msg) }
-        // Cut click-to-reflect latency: when a UI-mutating RPC completes,
-        // capture + encode a fresh frame instead of waiting for the next
-        // 1/fps tick (a full 500 ms at 2 fps).
-        srv.onRPCUIChanged = { VideoBroadcaster.shared.nudgeFrame() }
-        srv.onVideoStream = { [weak self] connection, fps, qualityRaw, verbose in
-            guard self != nil else { connection.cancel(); return }
-            // Verbose logging is global to the shared broadcaster (all clients
-            // share one encoder); last connection wins — good enough for debug.
-            VideoBroadcaster.verbose = verbose
-            let quality = VideoBroadcaster.Quality(rawValue: qualityRaw) ?? .auto
-            // XCUIScreen.main.screenshot() is a private XCTest API that must run
-            // on the main thread — hop over there synchronously from whatever
-            // queue the broadcaster ticks on.
-            VideoBroadcaster.shared.configure(fps: fps, quality: quality) {
-                let grab: () -> VideoBroadcaster.Frame? = { Self.captureFrameAndJPEG() }
-                if Thread.isMainThread { return grab() }
-                if let frame = Self.offMainFrame() { return frame }
-                var frame: VideoBroadcaster.Frame?
-                DispatchQueue.main.sync { frame = grab() }
-                return frame
-            }
-            let streamer = VideoStreamer(connection: connection)
-            self?.videoStreamersLock.lock()
-            self?.videoStreamers.insert(streamer)
-            self?.videoStreamersLock.unlock()
-            Self.logBuffer.append("🎥 video stream client connected (fps \(fps))")
-            streamer.start(onStop: { [weak self, weak streamer] in
-                Self.logBuffer.append("🎥 video stream client disconnected")
-                guard let streamer = streamer else { return }
-                self?.videoStreamersLock.lock()
-                self?.videoStreamers.remove(streamer)
-                self?.videoStreamersLock.unlock()
-            })
-        }
     }
 
     // MARK: - Config RPC

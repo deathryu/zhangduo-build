@@ -32,16 +32,7 @@ class JSONRPCServer {
 
     var onRPCRequest: ((String, [String: JSONValue]?, @escaping ([String: JSONValue]?, JSONRPCError?) -> Void) -> Void)?
     var onStateChange: ((Bool) -> Void)?
-    /// Hand off an authorized connection to the video streamer (host owns the
-    /// frame grabber + VideoStreamer). The server stops managing this connection
-    /// once handed off — the streamer keeps it alive and closes it on disconnect.
-    var onVideoStream: ((NWConnection, _ fps: Double, _ quality: String, _ verbose: Bool) -> Void)?
 
-    /// Fired right after a UI-mutating JSON-RPC completes (tap, swipe, home, …)
-    /// so the host can nudge the video pipeline to emit a keyframe immediately
-    /// instead of waiting for the next 1/fps tick — cuts perceived click-to-
-    /// reflect latency at low fps.
-    var onRPCUIChanged: (() -> Void)?
     /// Returns redacted log text for the (auth-required) GET /logs endpoint.
     var onLogsRequest: (() -> String)?
 
@@ -559,9 +550,6 @@ class JSONRPCServer {
         case ("GET", "/docs"):
             handleDocsPage(connection: connection)
 
-        case ("GET", "/stream"), ("GET", "/stream.ts"):
-            handleVideoStream(headers: headers, query: query, connection: connection)
-
         case ("GET", "/remote"):
             // The page itself is unauthenticated (it needs to load so the user can
             // paste a token). The RPC + stream calls it makes are authenticated.
@@ -922,47 +910,9 @@ class JSONRPCServer {
                          body: String(data: data, encoding: .utf8) ?? "{}")
     }
 
-    /// GET /stream[.ts]?ticket=… — live H.264-in-MPEG-TS screen video.
-    ///
-    /// `<video src>` can't sign its own request, so this is the one endpoint not
-    /// protected by an envelope. Instead it takes a single-use ticket minted over
-    /// the encrypted channel (`stream_ticket` RPC): short-lived, consumed on
-    /// first use, and useless to anyone who scrapes the URL afterwards.
-    /// Optional ?fps=N (0.5–30, default 5; what capture sustains depends on
-    /// the capture path and the device's temperature — see VideoBroadcaster).
-    /// Hands the connection to the host's
-    /// video streamer (kept open until the client disconnects).
-    private func handleVideoStream(headers: [String: String], query: String, connection: NWConnection) {
-        guard hasValidTicket(query) else {
-            sendHTTPResponse(connection: connection, status: 401,
-                             body: "Unauthorized: GET /stream needs ?ticket=<t>. "
-                                 + "Mint one with the stream_ticket RPC over the encrypted channel.")
-            return
-        }
-        guard let handoff = onVideoStream else {
-            sendHTTPResponse(connection: connection, status: 503, body: "Video streaming unavailable")
-            return
-        }
-        var fps = 5.0
-        var quality = "auto"
-        var verbose = false
-        for pair in query.split(separator: "&") {
-            let kv = pair.split(separator: "=", maxSplits: 1)
-            guard kv.count == 2 else { continue }
-            switch kv[0] {
-            case "fps":     if let v = Double(kv[1]) { fps = v }
-            case "quality": quality = String(kv[1])
-            case "verbose": verbose = (kv[1] == "1" || kv[1] == "true")
-            default: break
-            }
-        }
-        handedOff.insert(ObjectIdentifier(connection))
-        handoff(connection, fps, quality, verbose)
-    }
-
     /// True if the query carries a valid single-use `ticket=`.
     ///
-    /// Browser-issued GETs (`<video src>`, log links) can't carry an encrypted
+    /// Browser-issued GETs (log links) can't carry an encrypted
     /// envelope, so they present a ticket instead — minted over the encrypted
     /// channel by the `stream_ticket` RPC, valid ~60s, and consumed on first use.
     /// No long-lived secret ever appears in a URL.
@@ -1097,13 +1047,6 @@ class JSONRPCServer {
             let json = error.map { Self.errorJSON(rpcRequest.id, $0) }
                 ?? Self.resultJSON(rpcRequest.id, result ?? [:])
             self?.sendSealed(connection, seal: seal, json: json)
-            // Latency shortcut: when a UI-mutating RPC finishes, tell the video
-            // pipeline to grab an extra keyframe *now* instead of waiting for
-            // the next 1/fps tick. Without this, a 2 fps tap can wait up to
-            // ~500 ms before the user sees the reaction.
-            if Self.uiMutatingMethods.contains(method) {
-                self?.onRPCUIChanged?()
-            }
         }
     }
 
@@ -1164,15 +1107,6 @@ class JSONRPCServer {
         return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"" + msg + "\"},\"id\":null}"
     }
 
-    /// RPCs that visibly change what's on screen — used to trigger an out-of-
-    /// band keyframe on the video stream so the browser reflects the change
-    /// with sub-500 ms delay instead of waiting for the next capture tick.
-    private static let uiMutatingMethods: Set<String> = [
-        "tap", "double_tap", "long_press", "swipe", "drag_up", "drag_down",
-        "drag_move", "tap_element", "find_and_tap", "page",
-        "type", "clear_text", "home", "lock", "unlock",
-        "launch_app", "activate_app", "terminate_app",
-    ]
 
     // MARK: - Response Helpers
 

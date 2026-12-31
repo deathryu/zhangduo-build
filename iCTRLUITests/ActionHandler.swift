@@ -964,9 +964,9 @@ class ActionHandler {
     /// Interactions refused while a system alert covers the app, unless aimed
     /// by raw coordinates (see systemAlertBlocks).
     private static let uiActionMethods: Set<String> = [
-        "tap", "double_tap", "long_press", "swipe", "scroll", "drag",
-        "page", "page_down", "page_up", "collect",
-        "scroll_to_element", "scroll_to", "tap_element",
+        "tap", "double_tap", "long_press", "swipe", "drag",
+        "page", "page_down", "page_up",
+        "scroll_to",
     ]
 
     /// XCUIApplication.State raw values (see ForegroundApp.appStateForBundleID).
@@ -1068,7 +1068,7 @@ class ActionHandler {
         }
 
         // A drag on an anti-bot slider is an attempt to solve it: refused.
-        if ["swipe", "drag", "scroll"].contains(method), let c = lastChallenge, nowMonotonic - c.at < 120,
+        if ["swipe", "drag"].contains(method), let c = lastChallenge, nowMonotonic - c.at < 120,
            c.bid == resolveForegroundBundleId() {
             // A path is refused if any waypoint is on the check, not just its
             // start: it may press beside the slider and sweep across it.
@@ -1143,7 +1143,7 @@ class ActionHandler {
                 // A tap aimed at a control should make something happen, and
                 // some apps start late: give those the longer quiet window.
                 let hitControl: Bool = {
-                    if method == "tap_element" || method == "find_and_tap" { return true }
+                    if method == "find_and_tap" { return true }
                     if ["tap", "double_tap", "long_press"].contains(method) {
                         if cmd.ref != nil { return true }
                         if case .object? = data["hit"] { return true }
@@ -1439,8 +1439,8 @@ class ActionHandler {
     /// last action left it. Compared before a blind action so the reply can
     /// say the screen had changed underneath — not to refuse anything.
     private var lastSeen: (frame: ScreenSettle.Frame, pid: pid_t, at: TimeInterval)?
-    private static let seenOnRead: Set<String> = ["page_source", "screen_text", "screenshot", "collect"]
-    private static let alertCheckedReads: Set<String> = ["page_source", "screen_text", "find_element", "collect"]
+    private static let seenOnRead: Set<String> = ["page_source", "screen_text", "screenshot"]
+    private static let alertCheckedReads: Set<String> = ["page_source", "screen_text", "find_element"]
 
     /// Whether a system alert is up. A system alert puts SpringBoard's
     /// pid in front, so that cheap check gates the real one — a walk of
@@ -1549,7 +1549,7 @@ class ActionHandler {
         iCTRLUITests.logBuffer.append(String(format: "🚨 alert check %.0fms → %@", (nowMonotonic - t) * 1000, r ? "yes" : "no"))
         return r
     }
-    private static let switchingMethods: Set<String> = ["open_url", "open"]
+    private static let switchingMethods: Set<String> = ["open"]
     /// A coordinate tap with an alert up must land on one of its buttons.
     /// A guess aimed from a screenshot a few points off "Allow" can hit the
     /// alert's title with no warning — a little further and it grants tracking.
@@ -1592,7 +1592,7 @@ class ActionHandler {
         guard let f = element, f.width * f.height <= pointSize.width * pointSize.height * 0.5 else { return around }
         return f.insetBy(dx: -24, dy: -24)
     }
-    private static let pointTapMethods: Set<String> = ["tap", "double_tap", "long_press", "tap_element", "find_and_tap"]
+    private static let pointTapMethods: Set<String> = ["tap", "double_tap", "long_press", "find_and_tap"]
     /// Until then every alert check walks SpringBoard instead of trusting the
     /// front pid: set after a launch or a new page, when late permission
     /// alerts (tracking leaves the app's pid in front) show up.
@@ -1648,12 +1648,12 @@ class ActionHandler {
 
     /// Actions followed by a settle check (see ScreenSettle).
     private static let settleMethods: Set<String> = [
-        "tap", "double_tap", "long_press", "swipe", "scroll", "drag",
+        "tap", "double_tap", "long_press", "swipe", "drag",
         "page", "page_down", "page_up", "type", "clear_text",
-        "tap_element", "find_and_tap",
+        "find_and_tap",
         // A deep link lands on a page that is still loading (a maps route
         // can read "no info available" on the first look).
-        "open_url", "open",
+        "open",
     ]
     private static let settleDefaultTimeout = 2.0
     private static let settleMaxTimeout = 3.0
@@ -1768,8 +1768,6 @@ class ActionHandler {
             return findElementInfo(cmd)
         case "screen_text", "ocr":
             return screenText(cmd)
-        case "tap_element":
-            return tapElement(cmd)
         case "find_and_tap":
             return findAndTap(cmd)
         case "drag":
@@ -1790,8 +1788,6 @@ class ActionHandler {
             return configSet(cmd)
         case "status", "runner_status":
             return runnerStatus()
-        case "flow.run", "flow_run":
-            return flowRun(cmd)
         case "gesture":
             return gesture(cmd)
         case "cleanup":
@@ -1830,16 +1826,16 @@ class ActionHandler {
     private static let knownMethods: [String] = [
         "activate_app", "clear_text", "device_info", "double_tap", "drag", "snapshot_api",
         "find_and_tap", "find_element", "home", "installed_apps", "is_locked",
-        "launch_app", "list_apps", "lock", "long_press", "open", "open_url",
+        "launch_app", "list_apps", "lock", "long_press", "open",
         "page", "page_down", "page_source", "page_up", "reset", "resolve_app",
-        "screenshot", "scroll", "scroll_to", "scroll_to_element", "search_app",
-        "search_apps", "snapshot_bench", "swipe", "tap", "tap_element",
+        "screenshot", "scroll_to", "search_app",
+        "search_apps", "swipe", "tap",
         "screen_text", "ocr", "terminate_app", "type", "ui_tree", "unlock", "view_tree", "wait",
         "set_brightness", "get_brightness", "set_idle_timer", "pasteboard_get",
-        "pasteboard_set", "type_text",
+        "type_text",
         "stream", "frames", "app_recent", "recent_apps",
         "config.get", "config_get", "config.set", "config_set",
-        "status", "runner_status", "flow.run", "flow_run",
+        "status", "runner_status",
         "gesture", "cleanup", "doctor", "app_cache",
         "page_signature", "page_diff", "chat_anchors",
         "chat_messages", "chat_transcript", "wait_change", "wait_for_change",
@@ -3544,97 +3540,6 @@ class ActionHandler {
         return (out, nil)
     }
 
-    private func flowRun(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
-        var steps: [(String, [String: JSONValue]?)] = []
-
-        if let raw = cmd.rawParams?["steps"] {
-            switch raw {
-            case .string(let text):
-                for part in text.split(separator: ",") {
-                    let name = part.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !name.isEmpty { steps.append((name, nil)) }
-                }
-            case .array(let items):
-                for item in items {
-                    switch item {
-                    case .string(let name):
-                        steps.append((name, nil))
-                    case .object(let obj):
-                        let maybe = obj["method"]?.stringValue ?? obj["action"]?.stringValue
-                        guard let name = maybe, !name.isEmpty else {
-                            return (nil, Self.badRequest("each step object needs a non-empty method"))
-                        }
-                        let own = obj["params"]?.objectValue
-                            ?? obj.filter { $0.key != "method" && $0.key != "action" && $0.key != "params" }
-                        steps.append((name, own.isEmpty ? nil : own))
-                    default:
-                        return (nil, Self.badRequest("steps must hold method strings or method plus params objects"))
-                    }
-                }
-            default:
-                return (nil, Self.badRequest("steps must be an array or a comma separated string"))
-            }
-        }
-
-        if steps.isEmpty {
-            steps = [("home", nil), ("page_source", ["max_depth": .int(6), "max_elements": .int(400)])]
-        }
-
-        let budgetMs = Self.cfgInt("action_timeout_ms") ?? 3000
-        let budget = Double(budgetMs) / 1000
-        let stopOnError = cmd.rawParams?["stop_on_error"]?.boolValue ?? true
-        let includeResults = cmd.rawParams?["include_results"]?.boolValue ?? false
-
-        // Opt-in, not default: cleanup drops element refs and re-arms the breaker,
-        // which is what a flow wants when it starts a fresh piece of work after a
-        // wedged batch — and exactly what it must not do when it continues from the
-        // refs the previous call just handed out. Default false keeps 1.0.29
-        // behaviour byte for byte.
-        var preCleanupRan = false
-        if cmd.rawParams?["pre_cleanup"]?.boolValue == true {
-            _ = cleanup(ActionCommand(method: "cleanup", params: nil))
-            preCleanupRan = true
-        }
-
-        var rows: [JSONValue] = []
-        var failedAt: String?
-        let flowStart = nowMonotonic
-
-        for (name, params) in steps {
-            let stepStart = nowMonotonic
-            let (stepOut, stepErr) = dispatch(method: name, params: params)
-            let elapsed = nowMonotonic - stepStart
-            var row: [String: JSONValue] = [
-                "method": .string(name),
-                "ms": .int(Int((elapsed * 1000).rounded())),
-                "ok": .bool(stepErr == nil),
-            ]
-            if elapsed > budget { row["over_budget"] = .bool(true) }
-            if let err = stepErr {
-                row["error"] = .string(err.message)
-                failedAt = name
-            } else if includeResults, let payload = stepOut {
-                row["result"] = .object(payload)
-            }
-            rows.append(.object(row))
-            if stepErr != nil && stopOnError { break }
-        }
-
-        var out: [String: JSONValue] = [
-            "steps": .int(steps.count),
-            "ran": .int(rows.count),
-            "all_ok": .bool(failedAt == nil && rows.count == steps.count),
-            "total_ms": .int(Int(((nowMonotonic - flowStart) * 1000).rounded())),
-            "budget_ms": .int(budgetMs),
-            "pre_cleanup": .bool(preCleanupRan),
-            "results": .array(rows),
-        ]
-        if let stop = failedAt { out["failed_at"] = .string(stop) }
-        if !includeResults {
-            out["note"] = .string("include_results=true returns each step payload; without steps the pair home plus page_source runs.")
-        }
-        return (out, nil)
-    }
 
     /// SpringBoard's app state, behind the same 60-second breaker the foreground
     /// resolver keeps. This one question has been measured at 78 seconds on this
@@ -8538,66 +8443,6 @@ class ActionHandler {
         ], nil)
     }
 
-    private func tapElement(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
-        guard let elementId = cmd.elementId, !elementId.trimmingCharacters(in: .whitespaces).isEmpty else {
-            return (nil, JSONRPCError(code: -32602, message: "tap_element requires an 'element_id' (accessibility label or identifier)", data: nil))
-        }
-
-        let matchMode = (cmd.matchMode ?? "exact").lowercased()
-        guard let (element, _, _) = locateElement(query: elementId, type: cmd.elementType,
-                                                  bundleId: cmd.bundleId, matchMode: matchMode) else {
-            if let err = lastLocateError { return (nil, err) }
-            if let hit = slowTreeHit, hit.inView {
-                let f = hit.frame
-                let bid = cmd.bundleId ?? resolveForegroundBundleId()
-                if let err = splitRefusal(bid, at: CGPoint(x: f.midX, y: f.midY), method: cmd.name) { return (nil, err) }
-                tapTargetFrame = f
-                let r = fastHandler.fastTap(x: f.midX, y: f.midY)
-                if r.1 != nil { return r }
-                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(clampedInt(f.midX)),\(clampedInt(f.midY))) from the tree snapshot"),
-                         "hint": .string(coordsOnlyNote ?? slowTreeNote(cmd.bundleId ?? resolveForegroundBundleId()))], nil)
-            }
-            return (nil, JSONRPCError(
-                code: -32602,
-                message: "No element matching '\(elementId)'\(cmd.elementType.map { " of type '\($0)'" } ?? ""). " +
-                    "The label may differ from on-screen text (check page_source), or the element needs scrolling into view (page{direction}, then find again). Try match:'contains', or fall back to screenshot + coordinate tap.",
-                data: nil
-            ))
-        }
-        let targetBid = cmd.bundleId ?? resolveForegroundBundleId()
-        if !element.safeIsHittable,
-           let why = notHittableAdvice(label: element.label, frame: screenFrame(of: element, bundleId: targetBid)) {
-            let f = screenFrame(of: element, bundleId: targetBid)
-            return (nil, JSONRPCError(
-                code: -32602,
-                message: "Element '\(elementId)' can't be tapped: " + why,
-                data: ["x": .double(f.midX), "y": .double(f.midY)]
-            ))
-        }
-
-        // Tap by synthesized event a few pt off the element's center (fast, no
-        // post-event settling, slightly humanized) rather than XCUIElement.tap(),
-        // which can run ~4s when the tap navigates and has coincided with teardown.
-        let f = screenFrame(of: element, bundleId: targetBid)
-        let label = element.label
-        let (tx, ty) = humanizedPoint(in: f)
-        if let err = splitRefusal(targetBid, at: CGPoint(x: tx, y: ty), method: "tap_element") { return (nil, err) }
-        if cmd.bundleId != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
-        tapTargetFrame = f
-        if TouchInjection.useNative() {
-            TouchInjection.lastWasNative = true
-            if let e = ObjCException.catching({ element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }) {
-                return (nil, .serverError("tap_element: XCTest element tap failed: \(e)"))
-            }
-            return (["message": .string("Tapped element '\(label.isEmpty ? elementId : label)' via XCTest's element tap")], nil)
-        }
-        let r = routedTap(bid: targetBid, at: CGPoint(x: tx, y: ty)) ?? fastHandler.fastTap(x: tx, y: ty)
-        if let e = r.1 {   // fallback only if synthesized tap failed, and never by the app's own frames
-            guard nativeActionsSafe(for: targetBid) else { return (nil, e) }
-            element.tap()
-        }
-        return (["message": .string("Tapped element '\(label.isEmpty ? elementId : label)' at (\(Int(tx)),\(Int(ty)))")], nil)
-    }
 
     private func findElement(id: String, type: String?) -> XCUIElement {
         switch type?.lowercased() {

@@ -29,15 +29,15 @@ enum ZhangduoScriptStore {
     /// 脚本能调的方法，bootstrap 据此生成 zd.* —— 白名单外的摸不到。
     static let callable: [String] = [
         "tap", "double_tap", "long_press", "swipe", "page", "page_down", "page_up",
-        "page_source", "screenshot", "stream", "find_element", "tap_element",
-        "find_and_tap", "scroll_to_element", "type", "type_text", "clear_text",
+        "page_source", "screenshot", "stream", "find_element",
+        "find_and_tap", "type", "type_text", "clear_text",
         "drag", "wait", "home", "lock", "unlock", "is_locked", "launch_app",
         "activate_app", "terminate_app", "app_recent", "list_apps", "resolve_app",
-        "open_url", "device_info", "status", "logs", "cleanup", "doctor",
+        "device_info", "status", "logs", "cleanup", "doctor",
         "page_signature", "page_diff", "chat_anchors", "chat_messages",
         "chat_transcript", "wait_change", "config_get", "config.get",
-        "pasteboard_get", "pasteboard_set", "set_brightness", "get_brightness",
-        "set_idle_timer", "flow_run", "flow.run", "gesture", "app_cache",
+        "pasteboard_get", "set_brightness", "get_brightness",
+        "set_idle_timer", "gesture", "app_cache",
     ]
 
     /// 打进包里的保底脚本。换脚本这件事永远有兜底，不会把设备弄成砖。

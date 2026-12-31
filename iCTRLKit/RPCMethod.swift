@@ -262,18 +262,6 @@ struct RPCMethodRegistry {
             returns: "{exists, hittable, ref, element_type, is_text_input, x, y, width, height, center_x, center_y, label, value, note?} — element_type/is_text_input tell you if you matched a real input field vs a button; note flags the 'fake search bar' case. Then act by {ref}."
         ),
         RPCMethodDef(
-            name: "tap_element",
-            description: "Convenience: find an element by label/id and tap it in one call. Equivalent to find_element + tap{ref}. Prefer find_element when you also need the frame or want to double_tap/long_press.",
-            params: [
-                RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
-                RPCParamDef(name: "settle_timeout", type: "number", required: false, description: "Max seconds to wait for the screen to settle (default 2, max 3)."),
-                RPCParamDef(name: "element_id", type: "string", required: true, description: "Accessibility label or identifier"),
-                RPCParamDef(name: "match", type: "string", required: false, description: "'exact' (default) or 'contains'"),
-                RPCParamDef(name: "element_type", type: "string", required: false, description: "Element type filter"),
-            ],
-            returns: "{message}"
-        ),
-        RPCMethodDef(
             name: "find_and_tap",
             description: "Locate an element by label/identifier and tap it in one call. Default is a synthesized tap at the element's center (fast, ~1s). Call `wait` 1-2s after any navigation (back/tab-switch/page open) before using this: mid-transition, every locate step runs 5-30x slower and matches mid-animation geometry, so the same call that takes ~1s settled can take 10s+ and still succeed — do NOT blindly retry a timeout (the tap may have landed; check /logs). IMPORTANT: on SwiftUI List/ForEach rows a synthesized tap can report success yet never land — if the tap visibly does nothing, retry with fast:false, which drives the native XCUIElement.tap() pipeline (slower, waits for quiescence, but resolves the element at hit time). Same match semantics: element_id may be a label OR identifier; pair with match:'contains' for partial substring matching.",
             params: [
@@ -423,17 +411,6 @@ struct RPCMethodRegistry {
             description: "One call that answers whether the runner is healthy and what it is set to. Alias: runner_status. background_remaining_s is -1 when the process is unbounded (no expiry) and counts down once iOS grants a finite background window; at 0 this port stops answering until the host app is opened again. pairing and ddi belong to the host app on 8201 and always report host-side here.",
             params: [],
             returns: "{version, pid, uptime_s, background_remaining_s, brightness, is_idle_timer_disabled, foreground_bundle, pairing, ddi, config, note}"
-        ),
-        RPCMethodDef(
-            name: "flow.run",
-            description: "Run several methods in one round-trip. Alias: flow_run. steps takes plain method names or {method, params} objects, and an empty body runs home + page_source. Steps run in order and stop at the first failure unless stop_on_error is false; action_timeout_ms caps the whole batch.",
-            params: [
-                RPCParamDef(name: "steps", type: "array", required: false, description: "Method names or {method, params} objects, e.g. [\"home\", \"page_source\"]"),
-                RPCParamDef(name: "stop_on_error", type: "boolean", required: false, description: "true (default) stops at the first failing step"),
-                RPCParamDef(name: "include_results", type: "boolean", required: false, description: "true includes each step's own result payload"),
-                RPCParamDef(name: "pre_cleanup", type: "boolean", required: false, description: "true runs cleanup before the first step: drops element refs, re-arms the breaker. Default false, because a flow that continues from the previous call's refs must not lose them"),
-            ],
-            returns: "{steps, ran, all_ok, total_ms, budget_ms, pre_cleanup, results, failed_at?}"
         ),
         RPCMethodDef(
             name: "gesture",
@@ -591,19 +568,15 @@ struct RPCMethodRegistry {
     /// actually implements.
     static let capabilityTags: [String] = [
         "envelope_v1",         // /pair + encrypted /rpc envelopes (HMAC-SHA256)
-        "stream_ticket",       // stream_ticket RPC → single-use ?ticket= for /stream + /logs
-        "video_stream",        // GET /stream (H.264-in-MPEG-TS live screen)
+        "stream_ticket",       // stream_ticket RPC → single-use ?ticket= for /logs
         "remote_ui",           // GET /remote (browser control page)
         "page_source_filter",  // page_source{filter:{...}}
         "visible_only",        // page_source{visible_only:true} — viewport culling for long lists
         "max_depth",           // page_source{max_depth}
         "find_element_ref",    // find_element → ref; tap{ref}
-        "scroll_to_element",   // scroll_to_element → ref
         "clear_text",          // clear_text + type{clear:true}
-        "open_url",            // open_url deep links
         "resolve_app",         // resolve_app name → bundle_id
         "page",                // page{direction} precise paging
-        "collect",             // collect{pages}: page + read N screens in one call
         "stop_server",         // config{stop_server:true}
         "logs_history",        // GET /logs/history (persisted logs)
         "screenshot_jpeg",     // screenshot{format:'jpeg'|'png', quality} — jpeg is the default

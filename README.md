@@ -174,10 +174,9 @@ three-app limit, installing StikDebug *or* the iCTRL app is enough.
   at all. One key per device works over USB, the LAN and nearby.
 
 **Also included:**
-- live H.264 screen stream (`GET /stream`) and a browser control page (`GET /remote`)
+- a browser control page (`GET /remote`)
   that also works from another phone: full screen, a floating quick-control ball,
   and Add to Home Screen for a view with no browser bars;
-- deep links via `open_url`;
 - `home`, `lock`, `unlock`;
 - iOS 16 and later.
 
@@ -578,10 +577,10 @@ All methods are JSON-RPC 2.0 (`POST /rpc`). Highlights:
 
 | Group | Methods |
 |---|---|
-| **Touch** | `tap`, `double_tap`, `long_press`, `tap_element`, `find_and_tap`, `swipe`, `scroll`, `scroll_to_element`, `drag`, `page` |
+| **Touch** | `tap`, `double_tap`, `long_press`, `find_and_tap`, `swipe`, `drag`, `page` |
 | **Text** | `type` (with `submit`/`clear`), `clear_text` |
 | **Read** | `screenshot`, `page_source`, `find_element`, `screen_text` (Vision OCR) |
-| **Apps** | `launch_app`, `activate_app`, `terminate_app`, `list_apps`, `resolve_app`, `open_url` |
+| **Apps** | `launch_app`, `activate_app`, `terminate_app`, `list_apps`, `resolve_app` |
 | **Device** | `device_info`, `home`, `lock`, `unlock`, `is_locked`, `wait` |
 | **Server** | `config` (remote access, `nearby_discovery`, `device_name`, sessions and revocation, `stop_server`), `reset`, `stream_ticket` |
 
@@ -652,7 +651,7 @@ Notable behaviour:
   and tap replies carry `touch` (aimed and injected points).
   `config{touch_space}` other than `auto` is for diagnosis on a device.
 
-`GET /`, `GET /remote` (browser control page), `GET /stream` (live H.264),
+`GET /`, `GET /remote` (browser control page),
 `GET /logs`, and `GET /logs/history?date=` expose docs, a UI and redacted logs.
 `GET /whoami` (unauthenticated, same-origin only) returns the device id and versions, and
 every response carries the id in an `X-ICTRL-Device` header, so clients can keep
