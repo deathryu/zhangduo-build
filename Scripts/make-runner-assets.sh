@@ -31,16 +31,19 @@ import json, os, shutil, sys
 
 src, dst = sys.argv[1], sys.argv[2]
 # (png basename, size, scale, idiom) - mirrors the PNGs Scripts/make-runner-icons.py writes.
+# The iPad 1x entries are named "~ipad" on disk exactly like the 2x ones; writing them
+# without the suffix made the build report three missing icons on every run and ship a
+# catalog that was three slots short, which is the kind of noise that hides a real miss.
 SPEC = [
-    ("AppIcon20x20",             "20x20",     "1x", "ipad"),
+    ("AppIcon20x20~ipad",        "20x20",     "1x", "ipad"),
     ("AppIcon20x20@2x",          "20x20",     "2x", "iphone"),
     ("AppIcon20x20@2x~ipad",     "20x20",     "2x", "ipad"),
     ("AppIcon20x20@3x",          "20x20",     "3x", "iphone"),
-    ("AppIcon29x29",             "29x29",     "1x", "ipad"),
+    ("AppIcon29x29~ipad",        "29x29",     "1x", "ipad"),
     ("AppIcon29x29@2x",          "29x29",     "2x", "iphone"),
     ("AppIcon29x29@2x~ipad",     "29x29",     "2x", "ipad"),
     ("AppIcon29x29@3x",          "29x29",     "3x", "iphone"),
-    ("AppIcon40x40",             "40x40",     "1x", "ipad"),
+    ("AppIcon40x40~ipad",        "40x40",     "1x", "ipad"),
     ("AppIcon40x40@2x",          "40x40",     "2x", "iphone"),
     ("AppIcon40x40@2x~ipad",     "40x40",     "2x", "ipad"),
     ("AppIcon40x40@3x",          "40x40",     "3x", "iphone"),

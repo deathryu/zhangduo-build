@@ -113,6 +113,12 @@ targets:
         # rationale (raised via a LAN touch only when on Wi-Fi and remote is
         # unreachable — skipped on cellular).
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "掌舵 Runner 需要本地网络权限，用于在本机网络上提供自动化接口。"
+        # A generated launch screen. Without one iOS paints the window black until
+        # the first frame, and this runner spends its first seconds deliberately
+        # waiting before it backgrounds itself — so "still starting" and "stuck"
+        # looked identical, and the fix on the phone was to swipe back to the home
+        # screen by hand. With a launch screen the same wait shows a real screen.
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
         TEST_HOST: ""
     postBuildScripts:
       - name: "Strip unnecessary XCTest frameworks"

@@ -52,7 +52,15 @@ static BOOL sSetUpEntered = NO;
 //      bootstrap actually reached setUp, we never re-kick.
 //   2. Serialization: at most one re-kick in flight at a time (sReKickInFlight),
 //      cleared on a short delay, so we never stack concurrent runTestsInBackground:.
-static double sBootstrapDeadline = 0.0;    // CACurrentMediaTime() past which we give up
+static double sBootstrapDeadline = 0.0;
+/// CACurrentMediaTime when the pre-setUp backgrounding attempt started. Drives the
+/// dense-then-sparse poll and the two-minute ceiling.
+static double sEarlyBackgroundStartedAt = 0.0;
+/// Set once one of our windows has been the key window. Until that has happened,
+/// "no key window" means "still booting", not "covered by a prompt" — reading the
+/// two as the same thing is what made a slow launch look like a stuck one.
+static BOOL sSawOwnKeyWindow = NO;
+static double sLastBackgroundLogAt = -100.0;    // CACurrentMediaTime() past which we give up
 static int    sReKickAttempts    = 0;      // diagnostics: how many re-kicks fired
 static BOOL   sReKickInFlight     = NO;     // don't overlap re-kicks
 static BOOL   sPollArmed          = NO;     // ensure the poll loop is armed once
@@ -278,50 +286,74 @@ static void swizzled_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> de
 /// UIKit maintains this independently of XCTest, so unlike XCUIApplication it is
 /// safe to read this early.
 + (BOOL)isCoveredBySystemPrompt {
+    // Our own key window being up and visible is the strongest evidence that
+    // nothing is covering us — stronger than the scene's activationState, which
+    // also reads `foregroundInactive` while the scene is still coming up. That
+    // overlap is exactly the case this check has to get right: waiting here
+    // because we could not tell "booting" from "covered" is what left the runner
+    // parked on a black screen until the retries ran out.
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) { continue; }
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.isKeyWindow && !w.isHidden && w.alpha > 0.01) {
+                sSawOwnKeyWindow = YES;
+                return NO;
+            }
+        }
+    }
+    // No key window of ours yet. Before one has ever appeared this is a launch in
+    // progress and we must not suspend into it; afterwards it means something is
+    // genuinely in front of us.
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (scene.activationState == UISceneActivationStateForegroundInactive) {
             return YES;
         }
     }
-    return NO;
+    return !sSawOwnKeyWindow;
 }
 
 + (void)armEarlyBackgrounding {
     if (sEarlyBackgroundArmed) { return; }
     sEarlyBackgroundArmed = YES;
+    sEarlyBackgroundStartedAt = CACurrentMediaTime();
     earlyLog(@"🏠 early-background armed — will suspend once nothing covers the runner");
-    [self attemptEarlyBackgroundingWithRetriesRemaining:60];
+    [self attemptEarlyBackgrounding];
 }
 
 /// Poll until nothing is covering us, then suspend once.
 ///
-/// 60 x 0.5s = 30s, budgeted for a person typing a passcode rather than machine
-/// latency. Giving up leaves the runner in front — a stall the user can clear,
-/// which is much cheaper than a launch that dies.
-+ (void)attemptEarlyBackgroundingWithRetriesRemaining:(NSInteger)retries {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+/// Dense for the first 8s (0.5s ticks), then sparse (2s) out to two minutes. The
+/// old shape was 60 fixed 0.5s ticks — 30s and then nothing. When a launch was
+/// merely slow, that expiry left the runner sitting in front on a black window
+/// with no RPC up yet, which reads as a hang: the user has to go to the home
+/// screen by hand, and a second launch can hit the same race. Slow-but-alive is
+/// worth waiting out; the sparse tail costs nothing when the launch is normal.
++ (void)attemptEarlyBackgrounding {
+    double elapsed = CACurrentMediaTime() - sEarlyBackgroundStartedAt;
+    double next = (elapsed < 8.0) ? 0.5 : 2.0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (sSetUpEntered || sTestStarted) {
             earlyLog(@"🏠 early-background skipped — bootstrap already progressed");
             return;
         }
+        double now = CACurrentMediaTime() - sEarlyBackgroundStartedAt;
+        if (now >= 120.0) {
+            earlyLog([NSString stringWithFormat:
+                      @"🏠 early-background gave up after %.0fs — nothing settled; leaving the runner in front "
+                      @"(RPC will still come up, it is just slower)", now]);
+            return;
+        }
+        // At most one status line every 2s, so a long wait does not bury the log.
+        void (^note)(NSString *) = ^(NSString *why) {
+            if (now - sLastBackgroundLogAt < 2.0) { return; }
+            sLastBackgroundLogAt = now;
+            earlyLog([NSString stringWithFormat:@"🏠 early-background waiting — %@ (%.0fs elapsed)", why, now]);
+        };
+
         if ([self isCoveredBySystemPrompt]) {
-            // Log the state once, not every 0.5s. If this signal turns out not to
-            // track the passcode sheet, that fact needs to be visible in the log
-            // rather than inferred from the outcome — this whole area has already
-            // cost several rounds of guessing.
-            // Every 2s rather than every tick: often enough to show progress,
-            // rare enough not to bury the rest of the log.
-            if (retries % 4 == 0) {
-                earlyLog([NSString stringWithFormat:
-                          @"🏠 early-background waiting — a system prompt covers the runner (%.0fs left)",
-                          retries * 0.5]);
-            }
-            if (retries > 0) {
-                [self attemptEarlyBackgroundingWithRetriesRemaining:retries - 1];
-            } else {
-                earlyLog(@"🏠 early-background gave up — a prompt is still up");
-            }
+            note(@"something covers the runner");
+            [self attemptEarlyBackgrounding];
             return;
         }
         // Device lock is a separate case: the runner can be launched from the
@@ -333,15 +365,8 @@ static void swizzled_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> de
             lockToken = -2;
         }
         if (lockToken >= 0 && notify_get_state(lockToken, &lockState) == NOTIFY_STATUS_OK && lockState != 0) {
-            if (retries % 4 == 0) {
-                earlyLog([NSString stringWithFormat:
-                          @"🏠 early-background waiting — device is locked (%.0fs left)", retries * 0.5]);
-            }
-            if (retries > 0) {
-                [self attemptEarlyBackgroundingWithRetriesRemaining:retries - 1];
-            } else {
-                earlyLog(@"🏠 early-background gave up — device still locked");
-            }
+            note(@"device is locked");
+            [self attemptEarlyBackgrounding];
             return;
         }
 
@@ -353,7 +378,7 @@ static void swizzled_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> de
         }
         @try {
             ((void (*)(id, SEL))objc_msgSend)(app, sus);
-            earlyLog(@"🏠 early-background: suspended (pre-setUp)");
+            earlyLog([NSString stringWithFormat:@"🏠 early-background: suspended (pre-setUp, after %.1fs)", now]);
         } @catch (NSException *e) {
             earlyLog([NSString stringWithFormat:@"🏠 early-background raised: %@", e.reason]);
         }
