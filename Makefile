@@ -46,8 +46,8 @@ PROBE_IPA     = BrightnessProbe.ipa
 # (see the PlistBuddy block below). Keep the three in step -- project.yml x2 and
 # here -- every time something ships. The Runner matters most: it is the process
 # that answers /whoami, so its CFBundleVersion is the one you read on the phone.
-SHIP_VERSION  ?= 1.0.30
-SHIP_BUILD    ?= 31
+SHIP_VERSION  ?= 1.0.31
+SHIP_BUILD    ?= 32
 
 # Signing identity is read from the freshly-built app (below, in `ipa`) so the
 # re-sign uses EXACTLY what xcodebuild chose from the Xcode project's automatic
@@ -96,15 +96,18 @@ ipa: build
 	@echo ""
 	@# === Runner IPA ===
 	@echo "🎨 Adding the app icon to Runner..."
-	@# The XCTRunner template declares no icon (no CFBundleIcons, no
-	@# Assets.car), so iOS shows a placeholder. Ship plain PNGs and point at
-	@# them with CFBundleIconFiles only: a CFBundleIconName would send iOS to
-	@# an Assets.car the Runner doesn't have, and it would fall back to the
-	@# placeholder (notifications included). Icons: Scripts/make-runner-icons.py.
+	@# The XCTRunner template declares no icon, so iOS shows a placeholder. Ship plain
+	@# PNGs and point at them with CFBundleIconFiles (legacy channel), AND build
+	@# Assets.car + CFBundleIconName (modern channel, added in 1.0.31/32) because the
+	@# icon cache keyed on display name + bundle id kept serving the OLD iCTRL
+	@# artwork to notification banners. Both channels ship: if actool fails, the
+	@# build degrades to the legacy channel instead of showing a placeholder.
+	@# Icons: Scripts/make-runner-icons.py (PNGs), make-runner-assets.sh (Assets.car).
 	@set -e; \
 	APP="$(BUILD_DIR)/$(RUNNER_APP)"; PLIST="$$APP/Info.plist"; PB=/usr/libexec/PlistBuddy; \
 	rm -f "$$APP"/AppIcon*.png; \
 	cp Config/RunnerIcon/*.png "$$APP/"; \
+	bash Scripts/make-runner-assets.sh "$$APP" "$$PLIST" || echo "icon: actool unavailable, keeping CFBundleIconFiles only"; \
 	$$PB -c "Delete :CFBundleIcons" "$$PLIST" 2>/dev/null || true; \
 	$$PB -c "Delete :CFBundleIcons~ipad" "$$PLIST" 2>/dev/null || true; \
 	$$PB -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$$PLIST"; \

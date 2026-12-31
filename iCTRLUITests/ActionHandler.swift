@@ -1695,6 +1695,8 @@ class ActionHandler {
             return collect(cmd)
         case "scroll":
             return scroll(cmd)
+        case "scroll_until_stable", "scroll_until":
+            return scrollUntilStable(cmd)
         case "type", "type_text":
             return typeText(cmd)
         case "clear_text":
@@ -1862,6 +1864,7 @@ class ActionHandler {
         "script.list", "script_list", "script.save", "script_save",
         "script.delete", "script_delete", "script.reload", "script_reload",
         "script.run", "script_run",
+        "scroll_until_stable", "scroll_until",
     ]
 
     /// Unknown method → name the closest matches and point at /schema, so a caller
@@ -10245,6 +10248,112 @@ class ActionHandler {
         return (out, nil)
     }
 
+    /// Scroll repeatedly until the content stops moving, so a caller never has to
+    /// guess how many swipes a long page needs - the blind repeated swiping this
+    /// replaces. Each step compares the content fingerprint before and after (the
+    /// same check `scroll` reports as moved/at_end) and stops on the first step
+    /// that moves nothing, or when max_scrolls is reached.
+    ///
+    /// This does move the screen; nothing on the page is modified, and scrolling
+    /// back the same number of steps restores the position.
+    ///
+    /// Limitation worth stating: a stable signature means the screen stopped
+    /// changing, not that a scroll bar hit the physical bottom. Content that is
+    /// still rendering looks stable for a moment, which is why interval_ms cannot
+    /// go below 200 and stable_times defaults to 2.
+    private func scrollUntilStable(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let t0 = nowMonotonic
+        let p = cmd.rawParams ?? [:]
+        let direction = (p["direction"]?.stringValue ?? cmd.direction ?? "up").lowercased()
+        guard ["up", "down", "left", "right"].contains(direction) else {
+            return (nil, JSONRPCError(code: -32602,
+                message: "Invalid direction '\(direction)'. Use up, down, left or right. " +
+                    "Note: direction is the finger movement: 'up' reveals content below.",
+                data: nil))
+        }
+        let maxScrolls = Int(min(max(p["max_scrolls"]?.doubleValue ?? 8, 1), 30))
+        let intervalMs = min(max(p["interval_ms"]?.doubleValue ?? 300, 200), 2000)
+        let needStable = Int(min(max(p["stable_times"]?.doubleValue ?? 2, 1), 4))
+        let fast = cmd.fast != false
+
+        // Same geometry as scroll(), kept in step by hand: vertical travel stays in
+        // 30%..80% of the height so a downward drag is not read as pull-to-refresh
+        // and the home-indicator area is never touched.
+        let s = pointSize
+        let midX = s.width / 2
+        let topY = s.height * 0.30, botY = s.height * 0.80
+        let dx = s.width * 0.275
+        let midY = s.height / 2
+        let (fx, fy, tx, ty): (Double, Double, Double, Double)
+        switch direction {
+        case "up":    (fx, fy, tx, ty) = (midX, botY, midX, topY)
+        case "down":  (fx, fy, tx, ty) = (midX, topY, midX, botY)
+        case "left":  (fx, fy, tx, ty) = (midX + dx, midY, midX - dx, midY)
+        default:      (fx, fy, tx, ty) = (midX - dx, midY, midX + dx, midY)
+        }
+
+        var scrolls = 0
+        var stable = 0
+        var moved = false
+        var signature = ""
+        var position: JSONValue?
+        var motion = "unavailable"
+
+        while scrolls < maxScrolls {
+            let before = scrollFingerprint()
+            if fast {
+                let r = fastHandler.fastSwipe(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: 0.3)
+                if r.1 != nil {
+                    switch direction {
+                    case "up":    app.swipeUp()
+                    case "down":  app.swipeDown()
+                    case "left":  app.swipeLeft()
+                    default:      app.swipeRight()
+                    }
+                }
+            } else {
+                switch direction {
+                case "up":    app.swipeUp()
+                case "down":  app.swipeDown()
+                case "left":  app.swipeLeft()
+                default:      app.swipeRight()
+                }
+            }
+            usleep(useconds_t(intervalMs * 1000))
+            let after = scrollFingerprint()
+            scrolls += 1
+            if let a = after { signature = a }
+            let outcome = scrollOutcome(before: before, after: after)
+            moved = outcome["moved"]?.boolValue ?? false
+            if let pos = outcome["position"] { position = pos }
+            if let m = outcome["motion_check"]?.stringValue { motion = m }
+            if moved {
+                stable = 0
+                continue
+            }
+            stable += 1
+            if stable >= needStable { break }
+        }
+
+        var out: [String: JSONValue] = [
+            "stable": .bool(!moved),
+            "scrolls": .int(scrolls),
+            "direction": .string(direction),
+            "max_scrolls": .int(maxScrolls),
+            "motion_check": .string(motion),
+            "signature": .string(signature),
+            "elapsed_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
+        ]
+        if let position = position { out["position"] = position }
+        if !moved {
+            out["at_end"] = .bool(true)
+            out["note"] = .string("Content stopped moving after \(scrolls) scroll(s): you are at the end in this direction. A stable signature means the screen stopped changing, not that a scroll bar hit the bottom; if the page was still loading, read again before concluding.")
+        } else if scrolls >= maxScrolls {
+            out["at_end"] = .bool(false)
+            out["note"] = .string("Hit max_scrolls (\(maxScrolls)) while the content kept moving. Raise max_scrolls if the page is deeper.")
+        }
+        return (out, nil)
+    }
     /// The transcript, reduced to what a caller actually reads.
     ///
     /// page_signature hands back hundreds of hierarchy lines, so a caller asking
@@ -10265,24 +10374,48 @@ class ActionHandler {
         let screenH = Double(screen.height) > 0 ? Double(screen.height) : 812
         let screenW = Double(screen.width) > 0 ? Double(screen.width) : 390
 
-        // The input row sits directly above the keyboard and carries a placeholder
-        // styled like the transcript; anything at or below the highest entry field
-        // is chrome, not a message, so the bubbles stop just above it.
-        let entryTop = nodes
-            .filter { Self.textEntryTypes.contains($0.type) && $0.y < screenH }
-            .map { $0.y }.min() ?? screenH
+        // The input row sits directly above the keyboard, so the bubbles stop just
+        // above it. Bubbles and the input field are BOTH TextViews, so anchoring on
+        // the FIRST entry field (min y) picked a message instead of the input row and
+        // crushed cutoff to the top of the list: on a real transcript that returned
+        // scanned:0 while chat_anchors read the same page fine. Anchor on the
+        // bottom-most entry row instead (the way chat_anchors does), and drop the
+        // input field by id.
+        func isInputRow(_ n: RenderedNode) -> Bool {
+            let lid = n.id.lowercased()
+            return lid.contains("chat_input") || lid.contains("chatinput")
+                || lid.contains("message_input") || lid.contains("input_area")
+        }
+        let entryNodes = nodes.filter {
+            Self.textEntryTypes.contains($0.type) && $0.y < screenH && $0.bottom > 1
+        }.filter { !isInputRow($0) }
+        let entryBottom = entryNodes.map { $0.bottom }.max()
+        let entryTop = entryBottom.map { b in
+            entryNodes.filter { $0.bottom >= b - 8 }.map { $0.y }.min() ?? b
+        } ?? screenH
         let cutoff = min(screenH, entryTop - 6)
 
-        var bubbles: [(node: RenderedNode, text: String)] = []
-        for n in nodes {
-            guard Self.textNodeTypes.contains(n.type) else { continue }
-            let raw = n.label.isEmpty ? n.value : n.label
-            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            guard n.h > 0, n.y < cutoff, n.bottom > 1, n.x < screenW else { continue }
-            bubbles.append((n, text))
+        func collectBubbles(_ limit: Double) -> [(node: RenderedNode, text: String)] {
+            var out: [(node: RenderedNode, text: String)] = []
+            for n in nodes {
+                guard Self.textNodeTypes.contains(n.type) else { continue }
+                if isInputRow(n) { continue }
+                let raw = n.label.isEmpty ? n.value : n.label
+                let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                guard n.h > 0, n.y < limit, n.bottom > 1, n.x < screenW else { continue }
+                out.append((n, text))
+            }
+            out.sort { $0.node.y < $1.node.y }
+            return out
         }
-        bubbles.sort { $0.node.y < $1.node.y }
+
+        var bubbles = collectBubbles(cutoff)
+        // Never answer "no messages" on a page that plainly has some: if the input
+        // row could not be located, scan the whole screen instead of returning an
+        // empty transcript (an empty answer is what sent the caller off to scroll
+        // by hand in the first place).
+        if bubbles.isEmpty { bubbles = collectBubbles(screenH) }
 
         var rows: [JSONValue] = []
         for (n, text) in bubbles.suffix(want) {
@@ -10396,7 +10529,7 @@ class ActionHandler {
             ("running", ["\u{8fd0}\u{884c}\u{4e2d}", "\u{6267}\u{884c}\u{4e2d}", "running", "\u{8fdb}\u{5ea6}", "progress"], false, false, true),
             ("error", ["\u{5931}\u{8d25}", "\u{9519}\u{8bef}", "error", "failed"], false, false, true),
             ("file_card", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"], false, false, true),
-            ("file_card_text", ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}", "attachment"], true, true, true),
+            // file_card_text is not in this table: judged screen-wide below.
         ]
 
         var found: [String: JSONValue] = [:]
@@ -10432,6 +10565,31 @@ class ActionHandler {
                    banded ? "input" : "screen")
         }
 
+        // file_card_text is judged on its own, screen-wide. A file card sits in the
+        // chat area, well above the input row, so the band never reached it
+        // (measured: {{82, 672}} on a 932-high screen, bandTop around 772) - and its
+        // label is the FILE NAME (zhangduo-App-nei-sheng-ji.md), which carries no
+        // "wen jian" / "file", so even a scanned card failed the word match. Identity
+        // goes by id first, then words, then a document extension. The label must be
+        // non-empty: blank TextViews used to light this anchor up on an empty
+        // transcript.
+        let cardTexts = texts.filter(onScreen).filter { !$0.label.isEmpty }
+        let cardById = cardTexts.filter { n in
+            let lid = n.id.lowercased()
+            return lid.contains("file_preview") || lid.contains("file_card")
+                || lid.contains("filecard") || lid.contains("attachment")
+        }
+        let cardExts = [".md", ".pdf", ".docx", ".doc", ".xlsx", ".xls",
+                        ".txt", ".csv", ".zip", ".png", ".jpg", ".jpeg"]
+        let cardByWord = cardTexts.filter { n in
+            let lower = n.label.lowercased()
+            if cardExts.contains(where: { lower.contains($0) }) { return true }
+            guard n.label.count <= Self.maxAnchorLabel else { return false }
+            return Self.wordHit(n.label + " " + n.value + " " + n.id,
+                                ["\u{6587}\u{4ef6}", "file", "\u{9644}\u{4ef6}",
+                                 "attachment", "\u{6587}\u{6863}"])
+        }
+        record("file_card_text", cardById.isEmpty ? cardByWord : cardById, "screen")
         if let custom = p["keywords"]?.stringValue ?? cmd.text {
             let extra = custom.split(separator: "|")
                 .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
