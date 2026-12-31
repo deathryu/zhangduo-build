@@ -1062,7 +1062,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
         // authorization grants. A usable answer means the grant landed.
 
-        guard waitUntilTestable(timeout: 180, grace: 45) else {
+        guard waitUntilTestable(timeout: 120, grace: 45) else {
 
             Self.logBuffer.append("🏠 auto-background skipped — XCTest never became testable")
 
@@ -1131,7 +1131,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // Set the moment a system surface is seen covering us, so that once the user
         // has actually typed the passcode we can leave promptly instead of sitting out
         // the whole grace window.
-        var sawPrompt = false
+        var lastPromptAt = Date.distantPast
 
         let started = Date()
 
@@ -1166,7 +1166,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
             let deviceLocked = LockStateMonitor.shared().isLocked
             if sceneBlocked || deviceLocked {
 
-                sawPrompt = true
+                lastPromptAt = Date()
 
                 // Periodic rather than once: a silent 30s wait is
 
@@ -1209,7 +1209,15 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
             // the runner look like it minimises on open with no chance to type — so hold
             // for a minimum window first, and only shorten it once a prompt was actually
             // seen (then one extra second covers its dismissal animation).
-            let settled = Date().timeIntervalSince(started) >= (sawPrompt ? 1.0 : grace)
+            // Never let a brief blip of the sheet shorten the wait. Seeing the sheet and
+            // then seeing our own scene active again does NOT mean it was answered: on the
+            // device the sheet stays up, the runner minimises anyway, and switching back
+            // shows the same sheet still waiting for input. The old one-second shortcut
+            // read that blip as "answered" and suspended on it. The floor is now the full
+            // grace window, pushed out again every time the sheet is seen.
+            let floor = Swift.max(started.addingTimeInterval(grace),
+                                  lastPromptAt.addingTimeInterval(20))
+            let settled = Date() >= floor
             if raised == nil, state != 0, settled { return true }
 
             if !logged {
