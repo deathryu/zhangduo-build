@@ -1023,6 +1023,26 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         "snapshot_api",
     ]
 
+    /// Read-only methods that spend whole seconds inside XCUITest: a full-tree
+    /// snapshot, an OCR pass, a multi-scroll stability probe.
+    ///
+    /// They used to share `rpcQueue` with the actions, so one 12-second
+    /// `scroll_until_stable` put every tap behind it for those same 12 seconds —
+    /// the client waited while the device did nothing an action had asked for.
+    ///
+    /// They get their own serial lane. This is NOT parallelism: XCUITest calls
+    /// still take the main thread one at a time, so a read and a tap never truly
+    /// run together. What changes is *what they wait for* — a tap now waits for
+    /// the single read currently on the main thread, not for every read queued
+    /// ahead of it. The lane is serial too, so two long reads can't interleave
+    /// their main-thread hops.
+    private static let slowReadMethods: Set<String> = [
+        "page_source", "view_tree", "ui_tree", "screenshot", "screen_text",
+        "scroll_to", "find_element", "scroll_until_stable", "wait_change",
+        "page_signature", "page_diff", "chat_anchors", "chat_messages",
+        "chat_transcript", "stream", "frames",
+    ]
+
     /// Compact one-line summary of the most useful params for the request log.
     /// Keeps element_id/x/y/bundle_id/direction/text-length so a crash post-mortem
     /// shows what an action targeted, without dumping the whole payload.
@@ -1076,6 +1096,24 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         return "\(f.method) (running \(secs)s)"
     }
 
+    private func setSlowReadInFlight(_ method: String?) {
+        uiHealthLock.lock()
+        slowReadInFlight = method.map { ($0, ProcessInfo.processInfo.systemUptime) }
+        uiHealthLock.unlock()
+    }
+
+    /// Whatever currently holds the main thread, so a timeout can name it. The
+    /// action lane is checked first: when a tap is waiting, the tap is what the
+    /// caller asked about.
+    private func mainThreadHolderSummary() -> String? {
+        if let f = uiInFlightSummary() { return f }
+        uiHealthLock.lock()
+        defer { uiHealthLock.unlock() }
+        guard let f = slowReadInFlight else { return nil }
+        let secs = Int(ProcessInfo.processInfo.systemUptime - f.since)
+        return "\(f.method) (running \(secs)s, slow-read lane)"
+    }
+
     /// Consecutive timeouts before the UI channel is treated as unhealthy. Two
     /// keeps a single slow-but-recoverable action (a heavy page snapshot) from
     /// tripping it, while still reacting on the second confirmation.
@@ -1113,13 +1151,19 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     }
 
     /// A UI method finished, so the channel is alive again.
-    private func noteUISuccess() {
+    ///
+    /// `silent` is for the slow-read lane: it proves the main thread answers, so
+    /// it must clear the streak, but "UI channel recovered" would be a lie when
+    /// no action was ever blocked.
+    private func noteUISuccess(silent: Bool = false) {
         uiHealthLock.lock()
         let wasTripped = uiTimeoutStreak >= Self.uiBreakerThreshold
         uiTimeoutStreak = 0
         uiBreakerTrippedAt = nil
         uiHealthLock.unlock()
-        if wasTripped { Self.logBuffer.append("✅ UI channel recovered — resuming normal dispatch") }
+        if wasTripped && !silent {
+            Self.logBuffer.append("✅ UI channel recovered — resuming normal dispatch")
+        }
     }
 
     /// Queue for methods that never touch XCUITest (see `nonUIMethods`).
@@ -1129,6 +1173,18 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// XCUITest call. Sharing a queue with the UI work would defeat that.
     private let nonUIQueue = DispatchQueue(label: "com.deathryu.zhangduo.rpc.nonui",
                                            attributes: .concurrent)
+
+    /// Serial lane for `slowReadMethods`, deliberately not `rpcQueue`: a long read
+    /// sitting in the action queue is what made a tap wait 12 seconds for work it
+    /// never depended on. Serial for the same reason `rpcQueue` is — one XCUITest
+    /// call on the main thread at a time, in order.
+    private let slowReadQueue = DispatchQueue(label: "com.deathryu.zhangduo.rpc.slowread")
+
+    /// The long read currently holding `slowReadQueue`, so a timeout on the action
+    /// lane can say whether a read was in progress and for how long. Kept apart
+    /// from `uiInFlight` on purpose: the two lanes can each have their own call in
+    /// flight, and collapsing them would make a post-mortem blame the wrong one.
+    private var slowReadInFlight: (method: String, since: TimeInterval)?
 
     /// Hard ceiling for a single RPC before we report failure to the client. With
     /// quiescence disabled + fast defaults, real actions finish well under 1s, so
@@ -1218,7 +1274,11 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
             // Non-UI methods take their own lane so diagnosis and recovery stay
             // available while the serial UI queue is wedged.
             let isUIMethod = !Self.nonUIMethods.contains(method)
-            let queue = isUIMethod ? self.rpcQueue : self.nonUIQueue
+            // Three lanes: diagnosis/recovery, long reads, and actions. A long read
+            // must not hold the queue an action waits in — see `slowReadMethods`.
+            let isSlowRead = Self.slowReadMethods.contains(method)
+            let queue: DispatchQueue = !isUIMethod ? self.nonUIQueue
+                : (isSlowRead ? self.slowReadQueue : self.rpcQueue)
             // Read-only polls (a log viewer pulling `logs`, a client list
             // re-reading `config`) would otherwise fill the very log being
             // read with their own request lines. They still count in timing
@@ -1250,7 +1310,9 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 let start = ProcessInfo.processInfo.systemUptime
                 var result: ([String: JSONValue]?, JSONRPCError?) = (nil, .internalError)
                 started.set(true)
-                if isUIMethod { self.setUIInFlight(method) }
+                if isUIMethod {
+                    if isSlowRead { self.setSlowReadInFlight(method) } else { self.setUIInFlight(method) }
+                }
 
                 // Log the request WITH key params BEFORE running it, so if this
                 // call crashes/hangs the persisted log shows exactly what was
@@ -1294,7 +1356,12 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 Self.logBuffer.recordTiming(method: method, ms: ms, ok: result.1 == nil, quiet: quiet)
                 // Completing at all proves the UI channel is alive, even if the
                 // action itself failed (element not found is a healthy answer).
-                if isUIMethod { self.setUIInFlight(nil); self.noteUISuccess() }
+                if isUIMethod {
+                    if isSlowRead { self.setSlowReadInFlight(nil) } else { self.setUIInFlight(nil) }
+                    // Both lanes prove the main thread answers, so both clear the
+                    // streak; only the action lane should announce recovery.
+                    self.noteUISuccess(silent: isSlowRead)
+                }
                 if let err = result.1 { Self.logBuffer.append("← ERR \(method): \(err.message)") }
                 done.signal()
                 replyOnce(result)  // may be a no-op if the watchdog already replied
@@ -1307,9 +1374,9 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                     // Queued, not hung: this call never started because another
                     // one holds the serial UI queue. It will still run once that
                     // finishes — the caller must know that before retrying.
-                    if isUIMethod, !started.get(), let holder = self.uiInFlightSummary() {
+                    if isUIMethod, !started.get(), let holder = self.mainThreadHolderSummary() {
                         Self.logBuffer.append("⏱ TIMEOUT \(method) — still queued behind \(holder)")
-                        self.noteUITimeout(method: method)
+                        if !isSlowRead { self.noteUITimeout(method: method) }
                         replyOnce((nil, .serverError(
                             "\(method) has NOT run yet: it is queued behind \(holder), which is stuck and can't be " +
                             "cancelled. It will still execute once that finishes — do not send it again. " +
@@ -1319,7 +1386,11 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
                         return
                     }
                     Self.logBuffer.append("⏱ TIMEOUT \(method) (>\(Int(budget))s) — still running in background")
-                    if isUIMethod { self.noteUITimeout(method: method) }
+                    // A slow read timing out is latency, not an unhealthy UI
+                    // channel: reads sit on their own lane now, so tripping the
+                    // breaker on one would reject the very taps that no longer
+                    // depend on it.
+                    if isUIMethod && !isSlowRead { self.noteUITimeout(method: method) }
                     replyOnce((nil, .serverError(
                         "\(method) exceeded \(Int(budget))s and may still be running on the device. " +
                         "Do NOT blindly retry — the action may have already succeeded. Call logs{text:\"\(method)\"} (an ordinary RPC on the non-UI lane, works even while UI calls are wedged) and look for '⏱ ✓ \(method)'. If UI calls keep timing out, reset rebuilds the accessibility connection."
