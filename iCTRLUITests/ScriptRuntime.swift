@@ -37,7 +37,7 @@ enum ZhangduoScriptStore {
         "page_signature", "page_diff", "chat_anchors", "chat_messages",
         "chat_transcript", "wait_change", "config_get", "config.get",
         "pasteboard_get", "set_brightness", "get_brightness",
-        "set_idle_timer", "gesture", "app_cache",
+        "set_idle_timer", "gesture", "app_cache", "icon_memory",
     ]
 
     /// 打进包里的保底脚本。换脚本这件事永远有兜底，不会把设备弄成砖。
@@ -197,7 +197,23 @@ enum ZhangduoScriptStore {
             });
           }
 
-          // 9. 白名单没被改空：zd 上摸得到的方法数
+          // 9. 无字按钮记忆库：list 结构对，page_signature 确实带出 icons/unlabeled
+          //    只读：不写标注、不点、不滚。
+          probe("icon_memory", function () {
+            var l = zd.icon_memory({ action: "list", limit: 1 });
+            var p = zd.page_signature({ max_elements: 5 });
+            var isArr = function (v) { return !!v && typeof v.length === "number"; };
+            var ok = !!(l && l.op === "list" && typeof l.count === "number"
+                        && p && isArr(p.icons) && isArr(p.unlabeled));
+            return { ok: ok, detail: {
+              notes: l && l.count,
+              icons: (p && isArr(p.icons)) ? p.icons.length : -1,
+              unlabeled: (p && isArr(p.unlabeled)) ? p.unlabeled.length : -1,
+              bundle: l && l.bundle
+            } };
+          });
+
+          // 10. 白名单没被改空：zd 上摸得到的方法数
           probe("script_surface", function () {
             var n = 0;
             for (var k in zd) {

@@ -87,7 +87,8 @@ for i in 1 2 3 4 5 6; do $I call screen_text '{"element_id":"<new screen text>"}
 | `screen_text` | — | `element_id`, `bundle_id` (Vision OCR) |
 | `screenshot` | — | `scale`, `format`, `quality` |
 | `stream` | — | `count` (1–8), `fps`, `quality`, `scale`, `changed_only` |
-| `page_signature` | — | `bundle_id` |
+| `page_signature` | — | `bundle_id`, `icons` |
+| `icon_memory` | `action` | `label`, `index`, `point`, `frame`, `id`, `bundle_id` |
 | `page_diff` | — | `baseline`, `bundle_id` |
 | `wait_change` | — | `timeout_ms`, `bundle_id` |
 | `chat_anchors` | — | `zone`, `bundle_id` |
@@ -145,11 +146,22 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 - A `ref` re-resolves the live element at tap time. If its app went to the background (system sheet, another app), the tap is refused at once: *"belongs to X, which is now in the background"*.
 - **Off-screen** → loop `page{direction}` → `find_element` until `in_view`; `moved:false` = the end, it isn't there. Paging is the only way to reach an off-screen element: there is no scroll-to-element shortcut.
 - **Text on screen ≠ accessibility label** (common). Copy the label from `page_source`, or use `match:"contains"`. An accessibility `identifier` shown in `page_source` is the most stable `element_id` of all. Duplicate labels → add `element_type`.
-- **Nothing matches but you can see it** → a custom control with no label (the failure lists what *is* on screen). Take its frame from `page_source` and `tap{x,y}`.
+- **Nothing matches but you can see it** → a custom control with no label (the failure lists what *is* on screen). Take its frame from `page_source` and `tap{x,y}`. If it will be needed again, name it once — see *Controls with no words on them*.
 - A coordinate `tap` returns `hit` (the element under the point, sampled before tapping) or `hit_warning` (nothing labelled there: likely empty space). `covering_layer:true`: a dialog/login layer covers the point and got the tap.
 - **Web pages often don't appear in the accessibility tree** (Safari: chrome only, `foreground_is_browser:true`; some in-app web views expose it). Trust `channel.recommended`; on `ocr` use `screenshot` → locate → `tap{x,y}`.
 - A **system alert** over the app (`system_alert:true`) blocks its ref actions. Answer it: `find_element{element_id:"<button>", bundle_id:"com.apple.springboard"}` → `tap{ref}`.
 - **`blocked_by:"captcha"`** (anti-bot slider/puzzle) or **`"rate_limit"`** ("take a break", "too busy"): never try to solve it — drags on it are refused. Use `close_candidates` or back out, wait, or report the step blocked. `promo_popup`: close it, never claim.
+
+## Controls with no words on them
+
+A third-party tab bar, a toolbar glyph, the round "jump to newest" arrow in a chat: the tree reports a `Button` with an empty label and an empty identifier. `find_element` has nothing to match on, OCR has nothing to read, and `page_signature`'s `anchors` skip it outright. Its **position** is the only knowable thing, so that is what gets remembered.
+
+- **Reading** — `page_signature` returns two extra lists beside `anchors`. `unlabeled[]` is up to 8 on-screen wordless controls, top to bottom, each with `index`, `at`, `size`. `icons[]` is those controls once they have names, with `label`, `at`, `size`, `match` (`same_page` when the page hash matched too, `moved` when only the position did), `confidence` (1.0 / 0.6) and `hits`.
+- **Naming one** — read a screenshot, decide what it does, then one call: `icon_memory{action:"set", label:"跳到最新消息", index:0}`. `index` comes straight from `unlabeled`. Knowing the spot already? `point:[179,716]`, `x`+`y`, or `frame:[x,y,w,h]` do the same job.
+- **Later** — `page_signature` on that page answers `icons:[{label:"跳到最新消息", at:"179,716", match:"same_page"}]`. It says **what the control is and where it is; it never taps.** Press it with `tap{x,y}` when pressing it is what you actually want.
+- **Managing** — `icon_memory{action:"list"}` for this app, `{action:"delete", id:"ic_1a2b3c"}` or `{action:"delete", label:"跳到"}` (substring), `{action:"clear"}` (this app only; `all:true` wipes every app).
+- A note is filed against bundle + page signature + position as a **fraction of the screen**, so it survives a rebuilt view and a different device size. A signature mismatch with a matching position still hits, marked `moved` — read those as hints, not facts.
+- Name only what will be met again. A one-off glyph costs more to describe than to tap by hand, and a library nobody maintains is worse than none: a wrong name turns into a wrong tap every time that page opens.
 
 ## Typing and searching
 

@@ -455,14 +455,35 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "page_signature",
-            description: "Collapses the page hierarchy into a stable hash by blanking every number (frames, addresses, counters) before hashing, then returns the anchors that have an identifier or a label. One read is cached for 700ms and shared with page_diff and chat_anchors, so a turn that asks three questions fetches the tree once; snapshot_ms and walk_ms say where the time went.",
+            description: "Collapses the page hierarchy into a stable hash by blanking every number (frames, addresses, counters) before hashing, then returns the anchors that have an identifier or a label. One read is cached for 700ms and shared with page_diff and chat_anchors, so a turn that asks three questions fetches the tree once; snapshot_ms and walk_ms say where the time went. It also reports the controls that have NO words on them, which the anchors list skips entirely: `icons` are such controls a person has already named with icon_memory (matched by page signature plus position, so the same screen brings the name back), and `unlabeled` are up to 8 of them still unnamed, in top-to-bottom order, with the index icon_memory takes. Turn both off with icons=false.",
             params: [
                 RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
                 RPCParamDef(name: "max_elements", type: "int", required: false, description: "anchors to return, default 30, max 200"),
                 RPCParamDef(name: "max_nodes", type: "int", required: false, description: "hierarchy nodes to read, default 800, 100...2000"),
                 RPCParamDef(name: "fresh", type: "boolean", required: false, description: "skip the 700ms read cache and take a new snapshot"),
             ],
-            returns: "{signature, bundle, lines, chars, nodes, anchors[{type,id,label}], snapshot_ms, walk_ms, cached, total_ms}"
+            returns: "{signature, bundle, lines, chars, nodes, anchors[{type,id,label}], icons[{id,label,type,at,size,match:same_page|moved,confidence,hits}], unlabeled[{index,type,at,size}], snapshot_ms, walk_ms, cached, total_ms}"
+        ),
+        RPCMethodDef(
+            name: "icon_memory",
+            description: "Names a control that has no words on it — a third-party tab-bar icon, a toolbar glyph, a floating arrow — and reads those names back. Such a control is invisible to every other reader here: its identifier and label are both empty, so page_signature's anchors skip it, find_element has nothing to match on, and OCR has no glyph to read. What the tree does say is where it is, so position is the handle: the note is filed against bundle + page signature + the control's rectangle as a FRACTION of the screen, and page_signature reports it again on any later read whose geometry fits (same_page when the signature also matches, moved when only the position does). A hit says what the control is and where it is; it never taps — that decision stays with the caller. Typical use is two calls: page_signature (read `unlabeled`), then this with `index`.",
+            params: [
+                RPCParamDef(name: "op", type: "string", required: false, description: "list (default) | set | delete | clear"),
+                RPCParamDef(name: "label", type: "string", required: false, description: "op=set: what this control does, in your own words (required). op=delete: substring to match against stored labels, within one app"),
+                RPCParamDef(name: "index", type: "int", required: false, description: "op=set: which entry of page_signature's unlabeled list, 0-based, top to bottom"),
+                RPCParamDef(name: "point", type: "array", required: false, description: "op=set: [x,y] in points; the smallest control containing that point is the one remembered"),
+                RPCParamDef(name: "frame", type: "array", required: false, description: "op=set: [x,y,w,h] in points, exactly as it should be remembered"),
+                RPCParamDef(name: "x", type: "number", required: false, description: "op=set: with y, same as point"),
+                RPCParamDef(name: "y", type: "number", required: false, description: "op=set: with x, same as point"),
+                RPCParamDef(name: "note", type: "string", required: false, description: "op=set: optional extra detail worth keeping"),
+                RPCParamDef(name: "id", type: "string", required: false, description: "op=set: rewrite this existing note instead of filing a new one. op=delete: the note to remove"),
+                RPCParamDef(name: "bundle", type: "string", required: false, description: "defaults to the foreground app"),
+                RPCParamDef(name: "all", type: "boolean", required: false, description: "op=clear: true wipes every app, not just this one"),
+                RPCParamDef(name: "all_bundles", type: "boolean", required: false, description: "op=list: true lists notes for every app"),
+                RPCParamDef(name: "limit", type: "int", required: false, description: "op=list: rows to return, default 30, max 200"),
+                RPCParamDef(name: "fresh", type: "boolean", required: false, description: "op=set: skip the 700ms read cache and take a new snapshot"),
+            ],
+            returns: "{op, saved, id, bundle, label, type, at, size, signature, count, hint} for op=set; {op, removed, bundle, notes[{id,label}]} for op=delete; {op, cleared, bundle} for op=clear; {op, count, bundle, notes[{id,bundle,label,type,sig,at,size,hits,note?}]} for op=list"
         ),
         RPCMethodDef(
             name: "page_diff",

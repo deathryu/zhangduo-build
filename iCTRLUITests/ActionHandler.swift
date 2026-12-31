@@ -1798,6 +1798,8 @@ class ActionHandler {
             return appCache(cmd)
         case "page_signature":
             return pageSignature(cmd)
+        case "icon_memory", "icon_memory_set":
+            return iconMemory(cmd)
         case "page_diff":
             return pageDiff(cmd)
         case "chat_anchors":
@@ -1838,6 +1840,7 @@ class ActionHandler {
         "status", "runner_status",
         "gesture", "cleanup", "doctor", "app_cache",
         "page_signature", "page_diff", "chat_anchors",
+        "icon_memory", "icon_memory_set",
         "chat_messages", "chat_transcript", "wait_change", "wait_for_change",
         "script.list", "script_list", "script.save", "script_save",
         "script.delete", "script_delete", "script.reload", "script_reload",
@@ -8937,6 +8940,66 @@ class ActionHandler {
             ]))
         }
 
+        // A control with nothing written on it is invisible to every reader in
+        // this file: the loop above skips it (identifier and label both empty),
+        // find_element has nothing to match on, and OCR has no glyph to read.
+        // The tree does still say where it is, so position is the handle: notes
+        // a person filed come back as `icons`, and the ones still unnamed are
+        // listed as `unlabeled` so a caller can see what it is allowed to name.
+        // Off by `icons:false` for a caller that only wants the hash.
+        var icons: [JSONValue] = []
+        var unlabeled: [JSONValue] = []
+        if p["icons"]?.boolValue ?? true {
+            let screen = pointSize
+            let screenW = Double(screen.width) > 0 ? Double(screen.width) : 390
+            let screenH = Double(screen.height) > 0 ? Double(screen.height) : 844
+            let sig = pageHash(norm)
+            let controls = iconControls(read, screenW: screenW, screenH: screenH)
+            let wordless = controls
+                .filter { $0.label.isEmpty && $0.id.isEmpty && $0.value.isEmpty }
+                .sorted { $0.y != $1.y ? $0.y < $1.y : $0.x < $1.x }
+
+            // A note filed on this screen beats one that merely has a control in
+            // the same place on some older page, and one node is reported once
+            // however many stale signatures still point at it.
+            let stored = IconMemory.shared.all(bundle: bundle).sorted { a, b in
+                let asame = (a["sig"] as? String) == sig, bsame = (b["sig"] as? String) == sig
+                if asame != bsame { return asame }
+                return ((a["updated_at"] as? Double) ?? 0) > ((b["updated_at"] as? Double) ?? 0)
+            }
+            var seen = Set<String>()
+            for e in stored {
+                guard let hit = Self.matchIcon(e, in: controls, screenW: screenW, screenH: screenH) else { continue }
+                guard seen.insert("\(Int(hit.x)),\(Int(hit.y))").inserted else { continue }
+                let samePage = (e["sig"] as? String) == sig
+                let noteId = (e["id"] as? String) ?? ""
+                IconMemory.shared.touch(id: noteId)
+                var row: [String: JSONValue] = [
+                    "id": .string(noteId),
+                    "label": .string((e["label"] as? String) ?? ""),
+                    "type": .string(hit.type),
+                    "at": .string(hit.at),
+                    "size": .string("\(Int(hit.w))x\(Int(hit.h))"),
+                    "match": .string(samePage ? "same_page" : "moved"),
+                    "confidence": .double(samePage ? 1.0 : 0.6),
+                    "hits": .int((e["hits"] as? Int) ?? 0),
+                ]
+                if let note = e["note"] as? String, !note.isEmpty { row["note"] = .string(note) }
+                icons.append(.object(row))
+            }
+
+            if p["unlabeled"]?.boolValue ?? true {
+                for (i, n) in wordless.prefix(8).enumerated() {
+                    unlabeled.append(.object([
+                        "index": .int(i),
+                        "type": .string(n.type),
+                        "at": .string(n.at),
+                        "size": .string("\(Int(n.w))x\(Int(n.h))"),
+                    ]))
+                }
+            }
+        }
+
         return ([
             "signature": .string(pageHash(norm)),
             "bundle": .string(bundle),
@@ -8944,11 +9007,201 @@ class ActionHandler {
             "chars": .int(norm.count),
             "nodes": .int(read.nodes),
             "anchors": .array(anchors),
+            "icons": .array(icons),
+            "unlabeled": .array(unlabeled),
             "snapshot_ms": .int(Int(read.snapshotMs.rounded())),
             "walk_ms": .int(Int(read.walkMs.rounded())),
             "cached": .bool(read.cached),
             "total_ms": .int(Int(((nowMonotonic - t0) * 1000).rounded())),
         ], nil)
+    }
+
+    // MARK: - A: controls that have no words on them
+
+    /// Types that are something you press. Images are deliberately out: a
+    /// banner and a chat avatar are also images with nothing written on them,
+    /// and listing them would drown the two icons that actually matter.
+    private static let iconControlTypes: Set<String> = ["Button", "Cell", "Link", "Switch"]
+
+    /// The on-screen controls of one read, filtered the same way for reading
+    /// and for annotating — an index the caller saw in `unlabeled` has to mean
+    /// the same node when it comes back to name it.
+    private func iconControls(_ read: PageRead, screenW: Double, screenH: Double) -> [RenderedNode] {
+        Self.parseRenderedNodes(read.rawLines).filter {
+            $0.w > 0 && $0.h > 0 && $0.x < screenW && $0.y < screenH
+                && $0.bottom > 0 && Self.iconControlTypes.contains($0.type)
+        }
+    }
+
+    /// A filed note is a rectangle as a fraction of the screen; a node on this
+    /// read is a rectangle in points. They agree when the centres are within
+    /// 4.5% of the screen and the areas are within a factor of four — loose on
+    /// purpose, because a rebuilt tab bar moves its icons a couple of points,
+    /// and a note that never matches is worth less than one that matches a
+    /// button that shifted slightly.
+    private static func matchIcon(_ e: [String: Any], in controls: [RenderedNode],
+                                  screenW: Double, screenH: Double) -> RenderedNode? {
+        guard let rx = e["rx"] as? Double, let ry = e["ry"] as? Double,
+              let rw = e["rw"] as? Double, let rh = e["rh"] as? Double,
+              rw > 0, rh > 0 else { return nil }
+        let cx = (rx + rw / 2) * screenW
+        let cy = (ry + rh / 2) * screenH
+        let area = rw * screenW * rh * screenH
+        guard area > 0 else { return nil }
+        var best: RenderedNode?
+        var bestScore = Double.greatestFiniteMagnitude
+        for n in controls {
+            let dx = abs(n.x + n.w / 2 - cx) / screenW
+            let dy = abs(n.y + n.h / 2 - cy) / screenH
+            guard dx < 0.045, dy < 0.045 else { continue }
+            let ratio = (n.w * n.h) / area
+            guard ratio > 0.25, ratio < 4 else { continue }
+            if dx + dy < bestScore { bestScore = dx + dy; best = n }
+        }
+        return best
+    }
+
+    /// The smallest control containing a point — how a caller that only knows
+    /// where it tapped turns that into the frame worth remembering.
+    private static func controlAt(_ controls: [RenderedNode], x: Double, y: Double) -> RenderedNode? {
+        controls
+            .filter { x >= $0.x - 2 && x <= $0.x + $0.w + 2 && y >= $0.y - 2 && y <= $0.y + $0.h + 2 }
+            .min { ($0.w * $0.h) < ($1.w * $1.h) }
+    }
+
+    private static func iconNumbers(_ v: JSONValue?) -> [Double] {
+        if case .array(let arr)? = v { return arr.compactMap { $0.doubleValue } }
+        return []
+    }
+
+    /// Name a control that has no words on it, and manage the names.
+    ///
+    /// The intended path is two calls: page_signature reports `unlabeled`, and
+    /// this is called with `index` — the same button the caller just saw
+    /// listed. `point` / `x`+`y` / `frame` are for a caller that already knows
+    /// exactly where the button is, either because it tapped it or because it
+    /// read the position off a screenshot.
+    private func iconMemory(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let p = cmd.rawParams ?? [:]
+        let op = (p["op"]?.stringValue ?? p["action"]?.stringValue ?? "list").lowercased()
+        let bundle = (p["bundle"]?.stringValue ?? cmd.bundleId)
+            ?? resolveForegroundBundleId() ?? "com.apple.springboard"
+
+        switch op {
+        case "set", "add", "learn":
+            let label = ((p["label"]?.stringValue ?? cmd.text) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty else {
+                return (nil, Self.badRequest("icon_memory op=set needs 'label': what this control does, in the caller's own words"))
+            }
+            let screen = pointSize
+            let screenW = Double(screen.width) > 0 ? Double(screen.width) : 390
+            let screenH = Double(screen.height) > 0 ? Double(screen.height) : 844
+            let read = pageRead(bundle, fresh: p["fresh"]?.boolValue == true)
+            let sig = pageHash(read.text)
+            let controls = iconControls(read, screenW: screenW, screenH: screenH)
+            let wordless = controls
+                .filter { $0.label.isEmpty && $0.id.isEmpty && $0.value.isEmpty }
+                .sorted { $0.y != $1.y ? $0.y < $1.y : $0.x < $1.x }
+
+            var target: RenderedNode?
+            let frame = Self.iconNumbers(p["frame"])
+            if frame.count >= 4 {
+                target = RenderedNode(type: "Rect", label: "", value: "", id: "",
+                                      x: frame[0], y: frame[1], w: frame[2], h: frame[3])
+            } else if let index = p["index"]?.intValue {
+                guard index >= 0, index < wordless.count else {
+                    return (nil, Self.badRequest("icon_memory op=set: index \(index) is out of range, this page has \(wordless.count) unlabeled controls"))
+                }
+                target = wordless[index]
+            } else {
+                let point = Self.iconNumbers(p["point"])
+                let px = point.count >= 2 ? point[0] : cmd.x
+                let py = point.count >= 2 ? point[1] : cmd.y
+                if let px = px, let py = py {
+                    target = Self.controlAt(controls, x: px, y: py)
+                }
+                // One wordless control and nothing said about which one: there
+                // is only one thing this note can be about.
+                if target == nil, wordless.count == 1 { target = wordless[0] }
+                guard target != nil else {
+                    return (nil, Self.badRequest("icon_memory op=set needs one of 'index' (from page_signature's unlabeled list), 'point':[x,y], 'x'+'y', or 'frame':[x,y,w,h]"))
+                }
+            }
+            guard let node = target else {
+                return (nil, Self.badRequest("icon_memory op=set: no control at that position"))
+            }
+
+            let saved = IconMemory.shared.upsert(
+                bundle: bundle, sig: sig, type: node.type,
+                x: node.x, y: node.y, w: node.w, h: node.h,
+                screenW: screenW, screenH: screenH,
+                label: label, note: p["note"]?.stringValue,
+                id: p["id"]?.stringValue)
+            return ([
+                "op": .string("set"),
+                "saved": .bool(true),
+                "id": .string((saved["id"] as? String) ?? ""),
+                "bundle": .string(bundle),
+                "label": .string(label),
+                "type": .string(node.type),
+                "at": .string(node.at),
+                "size": .string("\(Int(node.w))x\(Int(node.h))"),
+                "signature": .string(sig),
+                "count": .int(IconMemory.shared.count(bundle: bundle)),
+                "hint": .string("page_signature now reports this label on this page. It reports where the control is; it does not tap it."),
+            ], nil)
+
+        case "delete", "remove":
+            let removed = IconMemory.shared.delete(
+                id: p["id"]?.stringValue,
+                bundle: bundle,
+                label: p["label"]?.stringValue ?? cmd.text)
+            guard !removed.isEmpty else {
+                return (nil, Self.badRequest("icon_memory op=delete: no note matched, pass 'id' or 'label'"))
+            }
+            var rows: [JSONValue] = []
+            for e in removed {
+                rows.append(.object([
+                    "id": .string((e["id"] as? String) ?? ""),
+                    "label": .string((e["label"] as? String) ?? ""),
+                ]))
+            }
+            return (["op": .string("delete"), "removed": .int(removed.count),
+                     "bundle": .string(bundle), "notes": .array(rows)], nil)
+
+        case "clear", "reset":
+            // One app at a time unless `all` is said out loud: a library is
+            // cheap to rebuild by hand and expensive to rebuild from memory.
+            let all = p["all"]?.boolValue == true
+            let n = IconMemory.shared.clear(bundle: all ? nil : bundle)
+            return (["op": .string("clear"), "cleared": .int(n),
+                     "bundle": .string(all ? "all" : bundle)], nil)
+
+        default:
+            let limit = min(max(p["limit"]?.intValue ?? 30, 1), 200)
+            let allBundles = p["all_bundles"]?.boolValue == true
+            let (total, rows) = IconMemory.shared.list(bundle: allBundles ? nil : bundle, limit: limit)
+            var arr: [JSONValue] = []
+            for e in rows {
+                let sig = (e["sig"] as? String) ?? ""
+                var row: [String: JSONValue] = [
+                    "id": .string((e["id"] as? String) ?? ""),
+                    "bundle": .string((e["bundle"] as? String) ?? ""),
+                    "label": .string((e["label"] as? String) ?? ""),
+                    "type": .string((e["type"] as? String) ?? ""),
+                    "sig": .string(String(sig.prefix(8))),
+                    "at": .string("\(Int((e["x"] as? Double) ?? 0)), \(Int((e["y"] as? Double) ?? 0))"),
+                    "size": .string("\(Int((e["w"] as? Double) ?? 0))x\(Int((e["h"] as? Double) ?? 0))"),
+                    "hits": .int((e["hits"] as? Int) ?? 0),
+                ]
+                if let note = e["note"] as? String, !note.isEmpty { row["note"] = .string(note) }
+                arr.append(.object(row))
+            }
+            return (["op": .string("list"), "count": .int(total),
+                     "bundle": .string(allBundles ? "all" : bundle),
+                     "notes": .array(arr)], nil)
+        }
     }
 
     private static let pageBaselinePrefix = "zhangduo.pageBaseline."
