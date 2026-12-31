@@ -552,7 +552,7 @@ class JSONRPCServer {
 
         // Logs can carry sensitive context even redacted. They are GETs that a
         // browser issues directly, so they can't carry an envelope body — they
-        // use the same single-use ticket as /stream, minted over the encrypted
+        // use the same single-use ticket as /logs, minted over the encrypted
         // channel via the `stream_ticket` RPC.
         case ("GET", "/logs/files"):
             guard hasValidTicket(query) else { return sendUnauthorizedHTTP(connection) }
@@ -1000,7 +1000,7 @@ class JSONRPCServer {
             let result: [String: JSONValue] = [
                 "ticket": .string(issued.ticket),
                 "expires_in": .int(issued.expiresIn),
-                "hint": .string("Append ?ticket=<ticket> to GET /stream or /logs. "
+                "hint": .string("Append ?ticket=<ticket> to GET /logs. "
                               + "Single use, expires in \(issued.expiresIn)s."),
             ]
             sendSealed(connection, seal: seal, json: Self.resultJSON(rpcRequest.id, result))

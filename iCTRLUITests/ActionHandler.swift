@@ -2134,10 +2134,9 @@ class ActionHandler {
                 "screenshot response itself and use point = pixel / that scale. " +
                 "Bottom tab bars sit above the home-indicator safe area (~y \(clampedInt(frame.height) - 60)–\(clampedInt(frame.height) - 20))."
             ),
-            // Live device health. This is the call /remote polls for its status
-            // overlay, and the documented home for these metrics — they were
-            // previously attached only to coordinateHint, which rides along with
-            // tap/swipe responses and so never reached a plain device_info.
+            // Live device health: the documented home for these metrics. They
+            // were previously attached only to coordinateHint, which rides along
+            // with tap/swipe responses and so never reached a plain device_info.
             "system": .object(systemMetrics()),
         ]
         // Split view: each app in front and where it is drawn. The fields
