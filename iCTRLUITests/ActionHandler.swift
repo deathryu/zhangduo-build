@@ -8949,6 +8949,7 @@ class ActionHandler {
         // Off by `icons:false` for a caller that only wants the hash.
         var icons: [JSONValue] = []
         var unlabeled: [JSONValue] = []
+        var doubtful = 0
         if p["icons"]?.boolValue ?? true {
             let screen = pointSize
             let screenW = Double(screen.width) > 0 ? Double(screen.width) : 390
@@ -8967,23 +8968,77 @@ class ActionHandler {
                 if asame != bsame { return asame }
                 return ((a["updated_at"] as? Double) ?? 0) > ((b["updated_at"] as? Double) ?? 0)
             }
+            // The picture is the second opinion, and it costs a capture plus one
+            // small draw per candidate — so it is off unless asked. Geometry is
+            // free and exact; the picture is what survives a rebuilt bar.
+            let wantVisual = p["visual"]?.boolValue == true
+            let tolerance = min(max(p["visual_tolerance"]?.intValue ?? 10, 2), 24)
+            var capture: (cg: CGImage, scale: Double)?
+            if wantVisual, !stored.isEmpty { capture = iconCapture(screen) }
+            var printCache: [String: String] = [:]
+            func pictureOf(_ n: RenderedNode) -> String? {
+                let key = "\(Int(n.x)),\(Int(n.y)),\(Int(n.w)),\(Int(n.h))"
+                if let cached = printCache[key] { return cached.isEmpty ? nil : cached }
+                guard let cap = capture else { return nil }
+                let v = iconPrint(n, cap)
+                printCache[key] = v ?? ""
+                return v
+            }
+
             var seen = Set<String>()
             for e in stored {
-                guard let hit = Self.matchIcon(e, in: controls, screenW: screenW, screenH: screenH) else { continue }
+                var hit = Self.matchIcon(e, in: controls, screenW: screenW, screenH: screenH)
+                var how = hit == nil ? "" : ((e["sig"] as? String) == sig ? "same_page" : "moved")
+                var distance = -1
+
+                if wantVisual, let target = (e["dhash"] as? String).flatMap(IconFingerprint.parse) {
+                    if let h = hit {
+                        // Geometry says "here". The picture does not get to veto
+                        // that: the stored rectangle is only as tight as the last
+                        // frame was, and a looser crop alone moves the hash past
+                        // ten bits. It gets to say how sure we are instead.
+                        if let got = pictureOf(h), let have = IconFingerprint.parse(got) {
+                            distance = IconFingerprint.distance(target, have)
+                        }
+                    } else if let found = Self.visualMatch(target, in: wordless, take: pictureOf, tolerance: tolerance) {
+                        hit = found.0
+                        how = "visual"
+                        distance = found.1
+                    }
+                }
+
+                guard let hit = hit else { continue }
                 guard seen.insert("\(Int(hit.x)),\(Int(hit.y))").inserted else { continue }
-                let samePage = (e["sig"] as? String) == sig
                 let noteId = (e["id"] as? String) ?? ""
                 IconMemory.shared.touch(id: noteId)
+                var confidence: Double = how == "same_page" ? 1.0 : (how == "moved" ? 0.6 : 0.5)
+                var suspect = false
+                if distance >= 0 {
+                    if distance <= tolerance {
+                        // Agreement is the strongest evidence there is: a
+                        // position-only guess becomes a fact.
+                        confidence = how == "visual" ? 0.6 : min(1.0, confidence + 0.2)
+                    } else {
+                        // Right place, wrong picture: still reported, but demoted
+                        // below the guess it grew out of, and marked.
+                        confidence = 0.4
+                        suspect = true
+                        doubtful += 1
+                    }
+                }
                 var row: [String: JSONValue] = [
                     "id": .string(noteId),
                     "label": .string((e["label"] as? String) ?? ""),
                     "type": .string(hit.type),
                     "at": .string(hit.at),
                     "size": .string("\(Int(hit.w))x\(Int(hit.h))"),
-                    "match": .string(samePage ? "same_page" : "moved"),
-                    "confidence": .double(samePage ? 1.0 : 0.6),
+                    "match": .string(how),
+                    "confidence": .double(confidence),
                     "hits": .int((e["hits"] as? Int) ?? 0),
                 ]
+                row["fp"] = .bool(!(((e["dhash"] as? String) ?? "").isEmpty))
+                if distance >= 0 { row["distance"] = .int(distance) }
+                if suspect { row["suspect"] = .bool(true) }
                 if let note = e["note"] as? String, !note.isEmpty { row["note"] = .string(note) }
                 icons.append(.object(row))
             }
@@ -9008,6 +9063,7 @@ class ActionHandler {
             "nodes": .int(read.nodes),
             "anchors": .array(anchors),
             "icons": .array(icons),
+            "icons_suspect": .int(doubtful),
             "unlabeled": .array(unlabeled),
             "snapshot_ms": .int(Int(read.snapshotMs.rounded())),
             "walk_ms": .int(Int(read.walkMs.rounded())),
@@ -9074,6 +9130,43 @@ class ActionHandler {
         return []
     }
 
+    /// One capture for a batch of fingerprints: taking a screenshot per control
+    /// would cost 100ms each, and a tab bar has six.
+    private func iconCapture(_ screen: CGRect) -> (cg: CGImage, scale: Double)? {
+        // XCUIScreen has to be read on the main thread, and an RPC does not
+        // arrive there; the rotation fix-up renders through UIKit too, so the
+        // whole thing crosses together.
+        return onMain { () -> (cg: CGImage, scale: Double)? in
+            var image: UIImage?
+            _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
+            guard let img = image, let cg = Self.uprightCGImage(img),
+                  screen.width > 0, screen.height > 0 else { return nil }
+            // Read the factor off the capture rather than UIScreen.scale: a
+            // window on a second display can be drawn at another scale.
+            return (cg, Double(cg.width) / Double(screen.width))
+        }
+    }
+
+    private func iconPrint(_ node: RenderedNode, _ capture: (cg: CGImage, scale: Double)) -> String? {
+        guard let gray = IconFingerprint.gray(capture.cg,
+                                              rect: CGRect(x: node.x, y: node.y, width: node.w, height: node.h),
+                                              scale: capture.scale) else { return nil }
+        return IconFingerprint.hex(IconFingerprint.dhash(gray))
+    }
+
+    /// The closest picture among `candidates`, when one is close enough.
+    private static func visualMatch(_ want: UInt64, in candidates: [RenderedNode],
+                                    take: (RenderedNode) -> String?,
+                                    tolerance: Int) -> (RenderedNode, Int)? {
+        var best: (RenderedNode, Int)?
+        for c in candidates {
+            guard let got = take(c), let have = IconFingerprint.parse(got) else { continue }
+            let d = IconFingerprint.distance(want, have)
+            if d <= tolerance, best == nil || d < best!.1 { best = (c, d) }
+        }
+        return best
+    }
+
     /// Name a control that has no words on it, and manage the names.
     ///
     /// The intended path is two calls: page_signature reports `unlabeled`, and
@@ -9132,12 +9225,28 @@ class ActionHandler {
                 return (nil, Self.badRequest("icon_memory op=set: no control at that position"))
             }
 
+            // The picture, taken now while the control is provably in front of
+            // us. Position dies when the bar is rebuilt; eight bytes of dHash
+            // outlive it.
+            var fp: String?
+            var fpNote = ""
+            if p["visual"]?.boolValue ?? true {
+                if let cap = iconCapture(screen) {
+                    fp = iconPrint(node, cap)
+                    if fp == nil { fpNote = "the control's rectangle is not fully on the capture" }
+                } else {
+                    fpNote = "the screen could not be captured here"
+                }
+            } else {
+                fpNote = "skipped (visual:false)"
+            }
+
             let saved = IconMemory.shared.upsert(
                 bundle: bundle, sig: sig, type: node.type,
                 x: node.x, y: node.y, w: node.w, h: node.h,
                 screenW: screenW, screenH: screenH,
                 label: label, note: p["note"]?.stringValue,
-                id: p["id"]?.stringValue)
+                id: p["id"]?.stringValue, fingerprint: fp)
             return ([
                 "op": .string("set"),
                 "saved": .bool(true),
@@ -9148,9 +9257,124 @@ class ActionHandler {
                 "at": .string(node.at),
                 "size": .string("\(Int(node.w))x\(Int(node.h))"),
                 "signature": .string(sig),
+                "dhash": .string(fp ?? ""),
+                "fingerprint_note": .string(fpNote),
                 "count": .int(IconMemory.shared.count(bundle: bundle)),
-                "hint": .string("page_signature now reports this label on this page. It reports where the control is; it does not tap it."),
+                "hint": .string("page_signature now reports this label on this page, and visual:true can find it again by picture. It reports where the control is; it does not tap it."),
             ], nil)
+
+        case "match", "find":
+            // Where is this remembered control on the screen in front of us?
+            // The whole point of having stored a picture: the layout moved, the
+            // glyph did not.
+            let needle = ((p["label"]?.stringValue ?? cmd.text) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let pool = IconMemory.shared.all(bundle: bundle)
+            var target: [String: Any]?
+            if let wanted = p["id"]?.stringValue, !wanted.isEmpty {
+                target = pool.first { ($0["id"] as? String) == wanted }
+            } else if !needle.isEmpty {
+                let lowered = needle.lowercased()
+                let hits = pool.filter { (($0["label"] as? String) ?? "").lowercased().contains(lowered) }
+                guard hits.count <= 1 else {
+                    var names: [String] = []
+                    for h in hits.prefix(8) {
+                        let name = (h["label"] as? String) ?? "?"
+                        let nid = (h["id"] as? String) ?? "?"
+                        names.append("\(name) [\(nid)]")
+                    }
+                    let list = names.joined(separator: ", ")
+                    return (nil, Self.badRequest("icon_memory op=match: \(hits.count) notes match that text — pass id. Candidates: " + list))
+                }
+                target = hits.first
+            }
+            guard let e = target else {
+                return (nil, Self.badRequest("icon_memory op=match: no note matched, pass 'id' or 'label'"))
+            }
+            let noteId = (e["id"] as? String) ?? ""
+            guard let wantHex = e["dhash"] as? String, let want = IconFingerprint.parse(wantHex) else {
+                return (nil, Self.badRequest("icon_memory op=match: note \(noteId) has no picture yet — call icon_memory{op:\"refresh\", id:\"\(noteId)\"} while that screen is in front"))
+            }
+            let screen = pointSize
+            let screenW = Double(screen.width) > 0 ? Double(screen.width) : 390
+            let screenH = Double(screen.height) > 0 ? Double(screen.height) : 844
+            let read = pageRead(bundle, fresh: p["fresh"]?.boolValue == true)
+            let controls = iconControls(read, screenW: screenW, screenH: screenH)
+            guard let cap = iconCapture(screen) else {
+                return (nil, Self.badRequest("icon_memory op=match: the screen could not be captured"))
+            }
+            var scored: [(RenderedNode, Int)] = []
+            for c in controls {
+                guard let got = iconPrint(c, cap), let have = IconFingerprint.parse(got) else { continue }
+                scored.append((c, IconFingerprint.distance(want, have)))
+            }
+            guard !scored.isEmpty else {
+                return (nil, Self.badRequest("icon_memory op=match: nothing on this screen could be pictured"))
+            }
+            scored.sort { $0.1 < $1.1 }
+            let tolerance = min(max(p["visual_tolerance"]?.intValue ?? 10, 2), 24)
+            let best = scored[0]
+            let second = scored.count > 1 ? scored[1] : nil
+            let gap = second.map { $0.1 - best.1 } ?? 64
+            let found = best.1 <= tolerance
+            let ambiguous = found && gap < 4
+            var out: [String: JSONValue] = [
+                "op": .string("match"),
+                "bundle": .string(bundle),
+                "id": .string(noteId),
+                "label": .string((e["label"] as? String) ?? ""),
+                "found": .bool(found),
+                "distance": .int(best.1),
+                "tolerance": .int(tolerance),
+                "ambiguous": .bool(ambiguous),
+                "candidates": .int(scored.count),
+                "type": .string(best.0.type),
+                "at": .string(best.0.at),
+                "size": .string("\(Int(best.0.w))x\(Int(best.0.h))"),
+            ]
+            if let s = second {
+                out["second_distance"] = .int(s.1)
+                out["second_at"] = .string(s.0.at)
+            }
+            if ambiguous {
+                out["note"] = .string("Best and second-best are only \(gap) bits apart: two controls here look alike, so this is a hint rather than an answer.")
+            } else if !found {
+                out["note"] = .string("Nothing on this screen is within \(tolerance)/64 bits of the stored picture; the control is probably not here.")
+            }
+            return (out, nil)
+
+        case "refresh", "relearn":
+            // Re-take the pictures for notes already on file. Needed after a
+            // reskin or a new iOS build: a stale fingerprint is worse than none,
+            // because geometry checks would start rejecting true hits.
+            let wanted = p["id"]?.stringValue
+            let pool = IconMemory.shared.all(bundle: bundle)
+            let targets = (wanted?.isEmpty == false) ? pool.filter { ($0["id"] as? String) == wanted } : pool
+            guard !targets.isEmpty else {
+                return (nil, Self.badRequest("icon_memory op=refresh: no notes to refresh for \(bundle)"))
+            }
+            let screen = pointSize
+            let screenW = Double(screen.width) > 0 ? Double(screen.width) : 390
+            let screenH = Double(screen.height) > 0 ? Double(screen.height) : 844
+            let read = pageRead(bundle, fresh: p["fresh"]?.boolValue == true)
+            let controls = iconControls(read, screenW: screenW, screenH: screenH)
+            guard let cap = iconCapture(screen) else {
+                return (nil, Self.badRequest("icon_memory op=refresh: the screen could not be captured"))
+            }
+            var updated = 0
+            var missed: [JSONValue] = []
+            for e in targets {
+                guard let node = Self.matchIcon(e, in: controls, screenW: screenW, screenH: screenH),
+                      let printed = iconPrint(node, cap) else {
+                    missed.append(.string((e["label"] as? String) ?? "?"))
+                    continue
+                }
+                IconMemory.shared.setFingerprint(id: (e["id"] as? String) ?? "", fp: printed)
+                updated += 1
+            }
+            return (["op": .string("refresh"), "bundle": .string(bundle),
+                     "asked": .int(targets.count), "updated": .int(updated),
+                     "not_on_screen": .array(missed)], nil)
 
         case "delete", "remove":
             let removed = IconMemory.shared.delete(
@@ -9195,6 +9419,7 @@ class ActionHandler {
                     "size": .string("\(Int((e["w"] as? Double) ?? 0))x\(Int((e["h"] as? Double) ?? 0))"),
                     "hits": .int((e["hits"] as? Int) ?? 0),
                 ]
+                row["fp"] = .bool(!(((e["dhash"] as? String) ?? "").isEmpty))
                 if let note = e["note"] as? String, !note.isEmpty { row["note"] = .string(note) }
                 arr.append(.object(row))
             }

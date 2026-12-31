@@ -87,8 +87,8 @@ for i in 1 2 3 4 5 6; do $I call screen_text '{"element_id":"<new screen text>"}
 | `screen_text` | — | `element_id`, `bundle_id` (Vision OCR) |
 | `screenshot` | — | `scale`, `format`, `quality` |
 | `stream` | — | `count` (1–8), `fps`, `quality`, `scale`, `changed_only` |
-| `page_signature` | — | `bundle_id`, `icons` |
-| `icon_memory` | `action` | `label`, `index`, `point`, `frame`, `id`, `bundle_id` |
+| `page_signature` | — | `bundle_id`, `icons`, `visual`, `visual_tolerance` |
+| `icon_memory` | `action` | `label`, `index`, `point`, `frame`, `id`, `bundle_id`, `visual`, `visual_tolerance` |
 | `page_diff` | — | `baseline`, `bundle_id` |
 | `wait_change` | — | `timeout_ms`, `bundle_id` |
 | `chat_anchors` | — | `zone`, `bundle_id` |
@@ -154,13 +154,16 @@ Most responses carry a **`hint`** (what limited the result, what to do next) —
 
 ## Controls with no words on them
 
-A third-party tab bar, a toolbar glyph, the round "jump to newest" arrow in a chat: the tree reports a `Button` with an empty label and an empty identifier. `find_element` has nothing to match on, OCR has nothing to read, and `page_signature`'s `anchors` skip it outright. Its **position** is the only knowable thing, so that is what gets remembered.
+A third-party tab bar, a toolbar glyph, the round "jump to newest" arrow in a chat: the tree reports a `Button` with an empty label and an empty identifier. `find_element` has nothing to match on, OCR has nothing to read, and `page_signature`'s `anchors` skip it outright. Its **position** is the only knowable thing, so that is what gets remembered — and, eight bytes cheaper than a name, its picture.
 
-- **Reading** — `page_signature` returns two extra lists beside `anchors`. `unlabeled[]` is up to 8 on-screen wordless controls, top to bottom, each with `index`, `at`, `size`. `icons[]` is those controls once they have names, with `label`, `at`, `size`, `match` (`same_page` when the page hash matched too, `moved` when only the position did), `confidence` (1.0 / 0.6) and `hits`.
-- **Naming one** — read a screenshot, decide what it does, then one call: `icon_memory{action:"set", label:"跳到最新消息", index:0}`. `index` comes straight from `unlabeled`. Knowing the spot already? `point:[179,716]`, `x`+`y`, or `frame:[x,y,w,h]` do the same job.
+- **Reading** — `page_signature` returns two extra lists beside `anchors`. `unlabeled[]` is up to 8 on-screen wordless controls, top to bottom, each with `index`, `at`, `size`. `icons[]` is those controls once they have names, with `label`, `at`, `size`, `match` (`same_page` when the page hash matched too, `moved` when only the position did, `visual` when the picture found it somewhere else), `confidence` (1.0 / 0.6 / 0.5), `hits`, `fp` (whether a picture is on file) and `distance` when a picture was consulted.
+- **With pictures** — pass `visual:true` and every geometric hit gets a second opinion: that control's rectangle is taken from one screenshot, cut to 32×32 greyscale, reduced to a 64-bit dHash and compared with the stored one. Within `visual_tolerance` bits (default 10 of 64) the hit is confirmed and its `confidence` rises; beyond it the hit is still reported but demoted to 0.4, marked `suspect:true` and counted in `icons_suspect`, because the position is right and the glyph may not be. A looser crop than the one that was stored is enough to move the hash past ten bits on its own, so the picture advises and never vetoes. Costs one screenshot (~110ms) and a small draw per candidate, so it is off unless asked for.
+- **Naming one** — read a screenshot, decide what it does, then one call: `icon_memory{action:"set", label:"跳到最新消息", index:0}`. `index` comes straight from `unlabeled`. Knowing the spot already? `point:[179,716]`, `x`+`y`, or `frame:[x,y,w,h]` do the same job. One screenshot is taken as part of the call and eight bytes of picture go into the note; `visual:false` leaves a position-only note instead, and `dhash` in the reply says which you got.
 - **Later** — `page_signature` on that page answers `icons:[{label:"跳到最新消息", at:"179,716", match:"same_page"}]`. It says **what the control is and where it is; it never taps.** Press it with `tap{x,y}` when pressing it is what you actually want.
+- **Finding it again by picture** — `icon_memory{action:"match", label:"跳到"}` (or `id`) photographs every wordless control on the screen in front, scores each against the stored picture and answers `{found, distance, second_distance, ambiguous, at, size}`. This is the part that survives a bar rebuilt in a different order, a different device width, or an update that merely moved things around. `ambiguous:true` means best and second-best were within 4 bits — two controls here look alike, so read it as a hint and press nothing.
+- **After a reskin or an app update** — a stale picture is worse than no picture, because it would veto true hits. When `suspect:true` starts turning up on a screen you can see is correct, `icon_memory{action:"refresh"}` re-photographs every note on the current screen and answers `{asked, updated, not_on_screen[]}`. Run it from the page those notes belong to; a note that is not on screen is left alone rather than re-pointed by guesswork.
 - **Managing** — `icon_memory{action:"list"}` for this app, `{action:"delete", id:"ic_1a2b3c"}` or `{action:"delete", label:"跳到"}` (substring), `{action:"clear"}` (this app only; `all:true` wipes every app).
-- A note is filed against bundle + page signature + position as a **fraction of the screen**, so it survives a rebuilt view and a different device size. A signature mismatch with a matching position still hits, marked `moved` — read those as hints, not facts.
+- A note is filed against bundle + page signature + position as a **fraction of the screen**, so it survives a rebuilt view and a different device size. A signature mismatch with a matching position still hits, marked `moved` — read those as hints, not facts. A stored picture settles it: right place with a matching glyph is a fact, right place with a different glyph is a different control.
 - Name only what will be met again. A one-off glyph costs more to describe than to tap by hand, and a library nobody maintains is worse than none: a wrong name turns into a wrong tap every time that page opens.
 
 ## Typing and searching

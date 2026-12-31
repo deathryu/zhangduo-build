@@ -205,9 +205,16 @@ enum ZhangduoScriptStore {
             var isArr = function (v) { return !!v && typeof v.length === "number"; };
             var ok = !!(l && l.op === "list" && typeof l.count === "number"
                         && p && isArr(p.icons) && isArr(p.unlabeled));
+            var withFp = 0;
+            if (p && isArr(p.icons)) {
+              for (var i = 0; i < p.icons.length; i++) {
+                if (p.icons[i] && p.icons[i].fp) { withFp += 1; }
+              }
+            }
             return { ok: ok, detail: {
               notes: l && l.count,
               icons: (p && isArr(p.icons)) ? p.icons.length : -1,
+              with_fp: withFp,
               unlabeled: (p && isArr(p.unlabeled)) ? p.unlabeled.length : -1,
               bundle: l && l.bundle
             } };

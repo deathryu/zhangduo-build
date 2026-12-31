@@ -461,14 +461,18 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "max_elements", type: "int", required: false, description: "anchors to return, default 30, max 200"),
                 RPCParamDef(name: "max_nodes", type: "int", required: false, description: "hierarchy nodes to read, default 800, 100...2000"),
                 RPCParamDef(name: "fresh", type: "boolean", required: false, description: "skip the 700ms read cache and take a new snapshot"),
+                RPCParamDef(name: "icons", type: "boolean", required: false, description: "false = omit icons/unlabeled and skip the work; default true"),
+                RPCParamDef(name: "unlabeled", type: "boolean", required: false, description: "false = report the named icons only"),
+                RPCParamDef(name: "visual", type: "boolean", required: false, description: "second opinion from the stored dHash: confirms (confidence up) or doubts (confidence 0.4 + suspect) each geometric hit, and finds moved controls by picture alone. Costs one screenshot (~110ms) plus one small draw per candidate; default false"),
+                RPCParamDef(name: "visual_tolerance", type: "int", required: false, description: "how many of the 64 bits a picture may differ by, default 10, 2...24"),
             ],
-            returns: "{signature, bundle, lines, chars, nodes, anchors[{type,id,label}], icons[{id,label,type,at,size,match:same_page|moved,confidence,hits}], unlabeled[{index,type,at,size}], snapshot_ms, walk_ms, cached, total_ms}"
+            returns: "{signature, bundle, lines, chars, nodes, anchors[{type,id,label}], icons[{id,label,type,at,size,match:same_page|moved|visual,confidence,hits,fp,distance?,suspect?}], icons_suspect, unlabeled[{index,type,at,size}], snapshot_ms, walk_ms, cached, total_ms}"
         ),
         RPCMethodDef(
             name: "icon_memory",
-            description: "Names a control that has no words on it — a third-party tab-bar icon, a toolbar glyph, a floating arrow — and reads those names back. Such a control is invisible to every other reader here: its identifier and label are both empty, so page_signature's anchors skip it, find_element has nothing to match on, and OCR has no glyph to read. What the tree does say is where it is, so position is the handle: the note is filed against bundle + page signature + the control's rectangle as a FRACTION of the screen, and page_signature reports it again on any later read whose geometry fits (same_page when the signature also matches, moved when only the position does). A hit says what the control is and where it is; it never taps — that decision stays with the caller. Typical use is two calls: page_signature (read `unlabeled`), then this with `index`.",
+            description: "Names a control that has no words on it — a third-party tab-bar icon, a toolbar glyph, a floating arrow — and reads those names back. Such a control is invisible to every other reader here: its identifier and label are both empty, so page_signature's anchors skip it, find_element has nothing to match on, and OCR has no glyph to read. What the tree does say is where it is, so position is the handle: the note is filed against bundle + page signature + the control's rectangle as a FRACTION of the screen, and page_signature reports it again on any later read whose geometry fits (same_page when the signature also matches, moved when only the position does). A hit says what the control is and where it is; it never taps — that decision stays with the caller. Typical use is two calls: page_signature (read `unlabeled`), then this with `index`. Every note also stores a 64-bit dHash of the control's picture (32x32 greyscale of its own rectangle, letterboxed, one bit per horizontal neighbour pair), because a rectangle dies when a bar is rebuilt and a glyph does not: op=match finds a remembered control by picture on whatever screen is in front, op=refresh re-takes pictures after a reskin, and page_signature{visual:true} uses them to confirm or veto geometric hits.",
             params: [
-                RPCParamDef(name: "op", type: "string", required: false, description: "list (default) | set | delete | clear"),
+                RPCParamDef(name: "op", type: "string", required: false, description: "list (default) | set | delete | clear | match | refresh"),
                 RPCParamDef(name: "label", type: "string", required: false, description: "op=set: what this control does, in your own words (required). op=delete: substring to match against stored labels, within one app"),
                 RPCParamDef(name: "index", type: "int", required: false, description: "op=set: which entry of page_signature's unlabeled list, 0-based, top to bottom"),
                 RPCParamDef(name: "point", type: "array", required: false, description: "op=set: [x,y] in points; the smallest control containing that point is the one remembered"),
@@ -481,9 +485,11 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "all", type: "boolean", required: false, description: "op=clear: true wipes every app, not just this one"),
                 RPCParamDef(name: "all_bundles", type: "boolean", required: false, description: "op=list: true lists notes for every app"),
                 RPCParamDef(name: "limit", type: "int", required: false, description: "op=list: rows to return, default 30, max 200"),
-                RPCParamDef(name: "fresh", type: "boolean", required: false, description: "op=set: skip the 700ms read cache and take a new snapshot"),
+                RPCParamDef(name: "fresh", type: "boolean", required: false, description: "skip the 700ms read cache and take a new snapshot"),
+                RPCParamDef(name: "visual", type: "boolean", required: false, description: "op=set: also store the control's picture, default true. Off gives a position-only note, which cannot survive a rebuilt bar"),
+                RPCParamDef(name: "visual_tolerance", type: "int", required: false, description: "op=match: how many of the 64 bits a picture may differ by, default 10, 2...24"),
             ],
-            returns: "{op, saved, id, bundle, label, type, at, size, signature, count, hint} for op=set; {op, removed, bundle, notes[{id,label}]} for op=delete; {op, cleared, bundle} for op=clear; {op, count, bundle, notes[{id,bundle,label,type,sig,at,size,hits,note?}]} for op=list"
+            returns: "{op, saved, id, bundle, label, type, at, size, signature, dhash, fingerprint_note, count, hint} for op=set; {op, found, distance, tolerance, ambiguous, candidates, type, at, size, second_distance?, second_at?, note?} for op=match; {op, asked, updated, not_on_screen[]} for op=refresh; {op, removed, bundle, notes[{id,label}]} for op=delete; {op, cleared, bundle} for op=clear; {op, count, bundle, notes[{id,bundle,label,type,sig,at,size,hits,fp,note?}]} for op=list"
         ),
         RPCMethodDef(
             name: "page_diff",
