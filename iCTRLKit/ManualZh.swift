@@ -29,7 +29,7 @@ enum ManualZh {
     static let entries: [String: Entry] = [
         // ── 读屏与感知 ────────────────────────────────────────────────
         "elements": Entry(
-            "轻量元素清单：只回 ref / type / label / frame，1–2k 字符，比 page_source 小一个数量级。默认只给看得见的可交互项，用来定位和确认当前屏有什么。",
+            "轻量元素清单：只回 ref / type / label / frame，1–2k 字符，比 page_source 小一个数量级。默认只给看得见的可交互项，用来定位和确认当前屏有什么。长列表页（客户端 6 秒超时那种）自动只读屏上可见的行，返回里 read_mode 说明走的哪条路，read_mode:\"tree\" 可强制读整棵树。",
             "读屏与感知",
             #"{"jsonrpc":"2.0","id":1,"method":"elements","params":{"interactive_only":true,"max":60}}"#),
 

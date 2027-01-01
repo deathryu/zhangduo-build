@@ -2962,6 +2962,144 @@ class ActionHandler {
     /// 存在的唯一理由是让正确做法变便宜：page_source 在长页面上 20k+ 字符，OCR 给不了 ref，
     /// 于是"读元素树"反而比"截图转字"贵，AI 当然选错。这一条把它反过来：默认只给看得见的
     /// 可交互项、最多 60 条、1-2k 字符，而且每一项都带能反复用的 ref。
+    // ── elements：长页面快路径 ──────────────────────────────────────────
+    /// 一次整树快照在长列表页上要 6 秒以上（Marvis 聊天页实测 6.4s），
+    /// 客户端 6 秒就超时，只能拿到空 body。这里先用「有限树」读法顶上：
+    ///   1. visibleListBody：只读可见 cell，成本不随滚动深度增长，长列表首选；
+    ///   2. boundedSnapshot + renderBoundedSnapshot(visibleRect:)：浅树渲染，
+    ///      只有树确实被截断（页面大）时才采纳；小页面交给整树，行为不变。
+    /// 返回 nil 表示快路径不适用，调用方继续走整树 snapshot。
+    private func elementsFastRead(bid: String, screen: CGRect, cap: Int,
+                                  interactiveOnly: Bool, kbTop: Double)
+        -> (result: [String: JSONValue], mode: String, ms: Int)? {
+        let started = nowMonotonic
+        var body: String?
+        var mode = "visible_list"
+        if let fast = visibleListBody(bid, verifyFresh: false) {
+            // 只有真长的列表才值得走这条：短列表整树更快也更全（nav_bar 等
+            // 只有整树里有），设置页那种一屏十来行的情况必须原样走整树。
+            guard fast.rows >= 60 || fast.cells >= 15 else { return nil }
+            body = fast.body
+        } else {
+            var written = 0
+            var trunc: ObjCBool = false
+            let viewport = visibleArea(of: bid)
+            if let root = ForegroundApp.boundedSnapshot(forBundleID: bid, maxDepth: 26, maxChildren: 20),
+               let text = ForegroundApp.renderBoundedSnapshot(root, maxDepth: 26, maxElements: 400,
+                                                              visibleRect: viewport,
+                                                              nodesWritten: &written, truncated: &trunc),
+               trunc.boolValue {
+                body = text
+                mode = "bounded"
+            }
+        }
+        guard let text = body else { return nil }
+
+        var items: [JSONValue] = []
+        var offscreenSkipped = 0
+        var keyboardCoveredSkipped = 0
+        var unlabeledSkipped = 0
+        var truncated = false
+        var seen = 0
+        for rawLine in text.components(separatedBy: "\n") {
+            if items.count >= cap { truncated = true; break }
+            guard let node = Self.parseRenderedLine(rawLine) else { continue }
+            seen += 1
+            let shown = node.label.isEmpty ? node.ident : node.label
+            let center = CGPoint(x: node.frame.midX, y: node.frame.midY)
+            let onScreen = !node.frame.isEmpty && screen.contains(center)
+            let covered = kbTop > 0 && !node.frame.isEmpty && node.frame.midY > kbTop + 4
+            let isActionable = Self.isActionableType(node.type)
+            if shown.isEmpty {
+                if isActionable, onScreen, !covered, !node.frame.isEmpty { unlabeledSkipped += 1 }
+                continue
+            }
+            if !onScreen, isActionable { offscreenSkipped += 1; continue }
+            if covered, isActionable { keyboardCoveredSkipped += 1; continue }
+            if interactiveOnly, !isActionable { continue }
+            let match: ElementRef.Match = node.label.isEmpty ? .identifier(node.ident) : .exactLabel(node.label)
+            let ref = makeRef(ElementRef(bundleId: bid, match: match, elementType: nil,
+                                         index: 0, createdAt: nowMonotonic))
+            items.append(.object([
+                "ref": .string(ref),
+                "type": .string(node.type),
+                "label": .string(shown),
+                "frame": .array([.double(node.frame.minX), .double(node.frame.minY),
+                                 .double(node.frame.width), .double(node.frame.height)]),
+            ]))
+        }
+        guard seen > 0, !items.isEmpty else { return nil }
+        let ms = Int(((nowMonotonic - started) * 1000).rounded())
+        var result: [String: JSONValue] = [
+            "items": .array(items),
+            "count": .int(items.count),
+            "bundle_id": .string(bid),
+            "coordinate_space": .string("points"),
+            "screen": .object(["width": .double(screen.width), "height": .double(screen.height)]),
+            "truncated": .bool(truncated),
+            "hint": .string("Listed without the full tree (this page is a long list): only what is on screen is here, "
+                            + "\(ms)ms. Tap with tap{\"ref\":\"el_12\"}. Missing something? Scroll it into view and "
+                            + "read again; read_mode:\"tree\" forces the full tree."),
+        ]
+        if truncated {
+            result["truncated_hint"] = .string("Only the first \(items.count) nodes are here (cap \(cap)).")
+        }
+        if keyboardCoveredSkipped > 0 {
+            result["keyboard_covered_skipped"] = .int(keyboardCoveredSkipped)
+            result["keyboard_covered_hint"] = .string("\(keyboardCoveredSkipped) interactive node(s) are behind the "
+                                                      + "on-screen keyboard and are not listed: put the keyboard away "
+                                                      + "and read again.")
+        }
+        if offscreenSkipped > 0 {
+            result["offscreen_skipped"] = .int(offscreenSkipped)
+            result["offscreen_hint"] = .string("\(offscreenSkipped) interactive node(s) sit off-screen and are not "
+                                               + "listed: scroll them into view (page_down / swipe) and read again.")
+        }
+        if unlabeledSkipped > 0 {
+            result["unlabeled_skipped"] = .int(unlabeledSkipped)
+            result["unlabeled_hint"] = .string("\(unlabeledSkipped) interactive node(s) have neither label nor "
+                                               + "identifier, so a ref cannot address them.")
+        }
+        return (result, mode, ms)
+    }
+
+    /// 节点类型名是否「可交互」，与 elements 里 walk 的判据同一份。
+    private static func isActionableType(_ typeName: String) -> Bool {
+        switch typeName {
+        case "Button", "TextField", "SecureTextField", "TextView", "SearchField", "Switch",
+             "Slider", "Link", "Cell", "MenuItem", "Tab", "Icon", "SegmentedControl", "PickerWheel":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 解析浅快照渲染的一行。类型名与 ForegroundApp.m 的 ICTRLTypeName 同名，
+    /// 所以和 walk 拿到的 elementTypeName 是同一套字符串。
+    private static func parseRenderedLine(_ raw: String)
+        -> (type: String, label: String, ident: String, frame: CGRect)? {
+        let line = raw.drop { $0 == " " }
+        guard !line.isEmpty, let frameStart = line.range(of: ", {{") else { return nil }
+        let head = line[..<frameStart.lowerBound]
+        guard let comma = head.firstIndex(of: ",") else { return nil }
+        let type = String(head[..<comma])
+        guard !type.isEmpty else { return nil }
+        func quoted(_ name: String) -> String {
+            guard let r = head.range(of: ", \(name): '") else { return "" }
+            let rest = head[r.upperBound...]
+            guard let end = rest.firstIndex(of: "'") else { return "" }
+            return String(rest[..<end])
+        }
+        let labelTxt = quoted("label")
+        let identTxt = quoted("id")
+        let tail = String(line[frameStart.lowerBound...])
+        let nums = tail.components(separatedBy: CharacterSet(charactersIn: "0123456789.-").inverted)
+            .filter { $0 != "" && $0 != "." && $0 != "-" }
+            .compactMap { Double($0) }
+        guard nums.count >= 4 else { return nil }
+        return (type, labelTxt, identTxt, CGRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3]))
+    }
+
     private func elements(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         guard let bid = cmd.bundleId ?? resolveForegroundBundleId(), !bid.isEmpty else {
             return (nil, Self.badRequest("elements needs to know which app to read: the front app could not be " +
@@ -2988,6 +3126,16 @@ class ActionHandler {
         // 键盘上沿只取一次：walk 里每个节点都问会拖慢整棵树。
         // 只在 visible_only 时探，其它情况用不到这份数据。
         let kbTop = visibleOnly ? keyboardCoversFromY() : 0
+
+        // 长页面快路径：整树一次 snapshot 在长列表页要 6 秒以上，会撞客户端的 6 秒超时。
+        if cmd.readMode != "tree",
+           let fast = elementsFastRead(bid: bid, screen: screen, cap: cap,
+                                       interactiveOnly: interactiveOnly, kbTop: kbTop) {
+            var out = fast.result
+            out["read_mode"] = .string(fast.mode)
+            out["read_ms"] = .int(fast.ms)
+            return (out, nil)
+        }
 
         func actionable(_ typeName: String) -> Bool {
             switch typeName {
@@ -3738,6 +3886,18 @@ class ActionHandler {
         return out
     }
 
+    /// Bring an app to the front from a background (RPC) thread.
+    /// -[XCUIApplication activate] asserts it runs on the main thread (iOS 27:
+    /// "must be called on the main thread"), and this handler runs on the RPC
+    /// queue, so activate is only ever reached through onMain. The
+    /// LSApplicationWorkspace path is tried first: it needs no main-thread hop
+    /// at all, and returns at once.
+    private func bringToFront(_ bundleId: String) -> Bool {
+        if bundleId.isEmpty { return false }
+        if ForegroundApp.openBundleID(bundleId) { return true }
+        return onMain { ForegroundApp.safeActivateBundleID(bundleId) }
+    }
+
     private func setAutolock(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         let started = nowMonotonic
         // RPC 预算给到 30s（见 rpcBudget），这里用 26s，留出回程与收尾的余地。
@@ -3761,7 +3921,7 @@ class ActionHandler {
             var shown: [String] = []
             if let app = app { shown = Self.autolockScreenLabels(app) }
             if restore, let o = origin, !o.isEmpty, o != "com.apple.Preferences" {
-                XCUIApplication(bundleIdentifier: o).activate()
+                _ = bringToFront(o)
             }
             let ms = Int(((nowMonotonic - started) * 1000).rounded())
             iCTRLUITests.logBuffer.append("🛑 set_autolock failed at \(stage): \(why)")
@@ -3775,7 +3935,7 @@ class ActionHandler {
         }
 
         let prefs = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
-        prefs.activate()
+        _ = bringToFront("com.apple.Preferences")
         usleep(500_000)
         let wait = max(1, min(6, deadline - Date().timeIntervalSince1970))
         guard prefs.waitForExistence(timeout: wait) else {
@@ -3820,7 +3980,7 @@ class ActionHandler {
         }()
 
         if restore, let o = origin, !o.isEmpty, o != "com.apple.Preferences" {
-            XCUIApplication(bundleIdentifier: o).activate()
+            _ = bringToFront(o)
             steps.append(.string("back to \(o)"))
         }
 

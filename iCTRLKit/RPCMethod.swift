@@ -67,8 +67,9 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "visible_only", type: "boolean", required: false, description: "Only nodes whose frame intersects the screen (default true)."),
                 RPCParamDef(name: "interactive_only", type: "boolean", required: false, description: "Only nodes a finger can act on - button, text field, cell, switch, slider, link, tab, menu item (default true)."),
                 RPCParamDef(name: "max", type: "number", required: false, description: "Cap on returned nodes, 1..60 (default 60)."),
+                RPCParamDef(name: "read_mode", type: "string", required: false, description: "'auto' (default): on a long recycling list read only the visible rows instead of one full-tree snapshot - a full read there takes 6s+ and the client times out at 6s with an empty body. 'tree' forces the full snapshot (what every page used before)."),
             ],
-            returns: "{count, items:[{ref, type, label, frame:[x,y,width,height]}], truncated, screen:{width,height}, coordinate_space:'points', hint}"),
+            returns: "{count, items:[{ref, type, label, frame:[x,y,width,height]}], truncated, screen:{width,height}, coordinate_space:'points', read_mode:'tree'|'visible_list'|'bounded', read_ms, hint}"),
         RPCMethodDef(
             name: "screen_text",
             description: "OCR the screen with Vision and return text boxes in the SAME shape find_element uses (x/y/width/height/center_x/center_y/label), so a hit feeds straight into tap{x:center_x,y:center_y}. FALLBACK for one specific failure: a long recycling list whose on-screen rows never reach the accessibility tree — measured on a scrolled WeChat chat list, every page_source variant returned ZERO on-screen rows because the element budget is spent on offscreen ones. Screenshots bypass the accessibility channel entirely, so this still works there. Limits: no `ref` (coordinates go stale on scroll — tap immediately), no identifier, element_type is always 'OCRText' so you cannot tell a button from a label, and it only sees RENDERED TEXT (icon-only buttons and images are invisible). Prefer find_element whenever the tree has the element.",

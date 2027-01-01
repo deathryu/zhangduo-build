@@ -78,6 +78,9 @@ struct ActionCommand {
     var restoreApp: Bool?
     // 区域 OCR：只识别这一块（屏幕点，"x,y,w,h"）；给了就裁剪后再识别。
     var region: String?
+    /// elements: "auto" (default, falls back to a limited-tree read on long lists),
+    /// "tree" (force one full snapshot), "visible_list" / "bounded" (force that path).
+    var readMode: String?
 
     init(method: String, params: [String: JSONValue]?) {
         self.name = method
@@ -141,6 +144,7 @@ struct ActionCommand {
         self.autolockValue = params?["value"]?.stringValue
         self.restoreApp = params?["restore_app"]?.boolValue
         self.region = params?["region"]?.stringValue
+        self.readMode = params?["read_mode"]?.stringValue
         self.rawParams = params
     }
 }
