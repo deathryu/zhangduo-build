@@ -193,11 +193,22 @@ extension ActionHandler {
         ], nil)
     }
 
-    /// unlock_status —— 只读：存没存、锁没锁、还剩几次。
-    func unlockStatus() -> ([String: JSONValue]?, JSONRPCError?) {
-        return (UnlockVault.shared.status(locked: LockStateMonitor.shared().isLocked), nil)
-    }
-
+    /// unlock_status —— 只读：存没存、锁没锁、还剩几次、屏黑不黑、前台是谁。
+    ///
+    /// 「锁着」其实有两种，处理方式不同：屏是黑的（要先点亮）和屏亮着停在
+    /// 锁屏界面（直接上滑输密码）。这里把亮度一起带出来，调用方不用再多问
+    /// 一次 get_brightness 才知道自己面对的是哪一种。
+    func unlockStatus() -> ([String: JSONValue]?, JSONRPCError?) {
+        let monitor = LockStateMonitor.shared()
+        let locked = monitor.refreshLockState()
+        var out = UnlockVault.shared.status(locked: locked)
+        if locked, let luma = averageLuma() {
+            out["screen_luma"] = .double((luma * 100).rounded() / 100)
+            out["screen_black"] = .bool(luma < 0.06)
+        }
+        out["foreground"] = .string(ForegroundApp.currentBundleID() ?? "unknown")
+        return (out, nil)
+    }
     /// unlock_now —— 唤醒 → 上滑 → 输密码 → 确认锁屏解除。
     ///
     /// 每一步都可能失败，所以返回体一定带 attempted / succeeded / reason，
@@ -283,16 +294,50 @@ extension ActionHandler {
         trail.append("tapped")
 
         // 4) 等锁屏解除。iOS 在最后一位就自动提交，这里只是等结果。
-        let unlocked = waitFor(4.0) { !monitor.isLocked }
-        if unlocked {
-            vault.resetFailures()
-            trail.append("unlocked")
-            let foreground = ForegroundApp.currentBundleID() ?? "unknown"
-            return (reply(true, true, "unlocked",
-                "Unlocked; the foreground app is \(foreground).",
-                extra: ["foreground": .string(foreground)]), nil)
-        }
-
+        let unlocked = waitFor(4.0) { !monitor.refreshLockState() }
+        if unlocked {
+            vault.resetFailures()
+            trail.append("unlocked")
+            var extraOut: [String: JSONValue] = [:]
+            var foreground = ForegroundApp.currentBundleID() ?? "unknown"
+            // 解锁完停在主屏，调用方接下来要操作的那个 App 已经不在了。给一个
+            // 可选的「回来吧」：显式传 restore_app 就把它拉回前台，省掉调用方
+            // 再发一次 launch_app —— 那一步在锁屏刚解除时很容易抢不到前台。
+            if let want = cmd.rawParams?["restore_app"]?.stringValue, !want.isEmpty {
+                // bringToFront 是 ActionHandler.swift 里的 private，跨文件够不着；
+                // 这里直接调它内部的首选路径（LSApplicationWorkspace，不需要主线程跳转）。
+                let ok = ForegroundApp.openBundleID(want)
+                trail.append("restore-app")
+                extraOut["restored"] = .bool(ok)
+                if ok { foreground = ForegroundApp.currentBundleID() ?? want }
+            }
+            extraOut["foreground"] = .string(foreground)
+            // 可选的自动回锁：只有显式传了 relock_after_s（>0）才锁回去，默认不锁。
+            // 使用者的用法是「手机常态锁屏、只有测 App 时才解开」，测完锁回是他要的；
+            // 但这绝不能是默认行为——他可能正拿着手机在用。
+            if let s = cmd.rawParams?["relock_after_s"]?.doubleValue, s > 0 {
+                let delay = min(s, 3600)
+                extraOut["relock_after_s"] = .int(Int(delay))
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak monitor] in
+                    guard let monitor = monitor else { return }
+                    do {
+                        try monitor.lockScreen(withTimeout: 5.0)
+                        // 日志数组归主线程管，后台直接 append 会撞车。
+                        DispatchQueue.main.async {
+                            iCTRLUITests.logBuffer.append("🔒 relock after \(Int(delay))s")
+                        }
+                    } catch {
+                        let why = error.localizedDescription
+                        DispatchQueue.main.async {
+                            iCTRLUITests.logBuffer.append("🔒 relock failed: \(why)")
+                        }
+                    }
+                }
+            }
+            return (reply(true, true, "unlocked",
+                "Unlocked; the foreground app is \(foreground).",
+                extra: extraOut), nil)
+        }
         let failures = vault.noteFailure()
         iCTRLUITests.logBuffer.append("🔒 unlock_now failed (\(failures)/\(UnlockVault.maxFailures))")
         return (reply(true, false, "wrong_password",

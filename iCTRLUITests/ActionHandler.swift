@@ -1678,6 +1678,19 @@ class ActionHandler {
         "page_signature", "page_diff", "chat_anchors", "chat_messages", "chat_transcript",
     ]
 
+    /// 锁屏时做不成的事：点、划、输、开 App，都会打在锁屏界面上。
+    /// 读类（elements / page_source / screenshot）故意不在这里——锁屏界面本身
+    /// 也能读，有些检查恰恰是要看它。锁屏相关的方法（unlock / lock / is_locked）
+    /// 更不能拦，否则就没有出路了。
+    private static let needsUnlockMethods: Set<String> = [
+        "tap", "double_tap", "long_press", "swipe", "page", "page_down", "page_up",
+        "scroll_until_stable", "scroll_until", "type", "type_text", "clear_text",
+        "drag", "gesture", "find_and_tap", "press",
+        "launch_app", "activate_app", "terminate_app",
+        "screen_text", "ocr", "set_autolock", "set_idle_timer",
+        "pasteboard_get", "wait_change", "wait_for_change",
+    ]
+
     private func dispatchInner(method: String, cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         // One page read is reused for a moment so a turn that asks for the
         // signature, the diff and the anchors pays one tree walk instead of
@@ -1687,6 +1700,19 @@ class ActionHandler {
         if !Self.cacheSafeMethods.contains(method) {
             Self.pageCache = nil
         }
+        // 锁屏时点、划、输都打在锁屏界面上，什么也做不成；但报出来的会是
+        // 「元素不存在」「点不到」这类看不出真相的错，调用方于是去查元素，越查越偏。
+        // 把状态直接说出来：该先解锁，不是该换选择器。
+        if Self.needsUnlockMethods.contains(method), LockStateMonitor.shared().refreshLockState() {
+            return (nil, JSONRPCError(code: -32001, message:
+                "device_locked: the phone is on the lock screen, so \(method) has nothing to act on. "
+                + "Call unlock first (set_unlock_password once beforehand); unlock_status says whether a "
+                + "password is stored and how many attempts are left.",
+                data: ["reason": .string("device_locked"),
+                       "recovery": .string("unlock"),
+                       "locked": .bool(true)]))
+        }
+
         switch method {
         case "device_info":
             return deviceInfo()
@@ -1715,7 +1741,7 @@ class ActionHandler {
         case "lock":
             return lock()
         case "unlock":
-            return unlock()
+            return unlock(cmd)
         case "is_locked":
             return isLocked()
         case "set_unlock_password":
@@ -2898,7 +2924,7 @@ class ActionHandler {
 
     /// 合规动作后把两本账都清零。
     ///
-    /// 护栏防的是「不看就拖」，不该惩罚已经照做的人：老马实测照着 refused 的提示读了
+    /// 护栏防的是「不看就拖」，不该惩罚已经照做的人：使用者实测照着 refused 的提示读了
     /// elements、按 ref 动过手，滑动仍然被拒——那是账记错了，不是他错了。
     private func habitClearStrikes(_ method: String) {
         if scrollHabitStrikes != 0 {
@@ -3861,7 +3887,7 @@ class ActionHandler {
     // MARK: - 系统设置页：自动锁定（B 方案，真常亮）
     //
     // set_idle_timer 只作用在本进程，而 Runner 全程不在前台，所以设备照旧锁屏——那是
-    // 假常亮。真常亮只有一条路：把系统的「自动锁定」改成「永不」。老马为此明确同意
+    // 假常亮。真常亮只有一条路：把系统的「自动锁定」改成「永不」。使用者为此明确同意
     // 破「不做设置页 UI 自动化」这条红线，因为这是唯一可靠的做法。
     //
     // 只走这四个控件：设置 → 显示与亮度 → 自动锁定 → 选中，然后回读确认。
@@ -4072,7 +4098,6 @@ class ActionHandler {
         }
         return (out, nil)
     }
-
     /// Read the general pasteboard. Returns the string, or an empty one with
     /// has_strings=false when there is no plain text on the board.
     private func pasteboardGet() -> ([String: JSONValue]?, JSONRPCError?) {
@@ -4496,23 +4521,45 @@ class ActionHandler {
         }
     }
 
-    private func unlock() -> ([String: JSONValue]?, JSONRPCError?) {
+    /// unlock —— 以前这里只按一次 HOME 键把屏点亮：手机上设了密码就停在锁屏界面，
+    /// 调用方以为解开了，接着的每一步都打在锁屏界面上，最后报「元素不存在」。
+    /// 现在和 unlock_now 走同一条路：存了密码就真解（输密码、确认锁屏解除），
+    /// 没存密码才退回原来的唤醒行为，并且明确说清还锁着。
+    private func unlock(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         let monitor = LockStateMonitor.shared()
+        if !monitor.refreshLockState() {
+            return (["message": .string("Screen already unlocked"),
+                     "locked": .bool(false),
+                     "attempted": .bool(false),
+                     "succeeded": .bool(true)], nil)
+        }
+        if UnlockVault.shared.password() != nil {
+            return unlockNow(cmd)
+        }
         do {
             try monitor.unlockScreen(withTimeout: 5.0)
-            return (["message": .string("Screen unlocked")], nil)
         } catch {
             return (nil, .serverError(
-                "Unlock failed: \(error.localizedDescription). " +
-                "This only wakes the screen; if the device has a passcode, it cannot be entered automatically — " +
-                "the user must unlock manually. Call is_locked to check the current state."
+                "Unlock failed: \(error.localizedDescription). "
+                + "No password is stored, so this can only wake the screen."
             ))
         }
+        return (["message": .string("Screen woken, still on the lock screen: no password stored, "
+                                    + "so it cannot be entered. Call set_unlock_password once, then unlock again."),
+                 "locked": .bool(monitor.refreshLockState()),
+                 "attempted": .bool(false),
+                 "succeeded": .bool(false),
+                 "reason": .string("no_password"),
+                 "recovery": .string("set_unlock_password")], nil)
     }
 
+    /// is_locked —— 只读。这里主动再问一次：这个方法就是用来要一个确切答案的，
+    /// 不该拿一个可能还没被通知刷新的旧缓存值回答。
     private func isLocked() -> ([String: JSONValue]?, JSONRPCError?) {
-        let locked = LockStateMonitor.shared().isLocked
-        return (["locked": .bool(locked)], nil)
+        let monitor = LockStateMonitor.shared()
+        let locked = monitor.refreshLockState()
+        return (["locked": .bool(locked),
+                 "has_password": .bool(UnlockVault.shared.hasStoredItem())], nil)
     }
 
     // MARK: - App Control

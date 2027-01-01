@@ -8,6 +8,7 @@
 
 @implementation LockStateMonitor {
     BOOL _isLocked;
+    BOOL _registered;
     int _notifyToken;
 }
 
@@ -34,9 +35,30 @@
         });
         if (status != NOTIFY_STATUS_OK) {
             NSLog(@"iCTRL: Failed to register lock state notifications");
+        } else {
+            _registered = YES;
+            // 通知只在锁屏状态「变化」时回调。Runner 常常是在手机已经锁着的
+            // 状态下起来的——那次变化早就发生过了，回调不会再补一遍，于是
+            // _isLocked 一路停在初值 NO：锁着的手机被当成亮着的，读屏读不到
+            // 东西、点击点不中，最后报出来的是「元素不存在」这种看不出真相的错。
+            // 注册成功后先主动问一次，把初值对齐到真实状态。
+            uint64_t state = UINT64_MAX;
+            if (notify_get_state(_notifyToken, &state) == NOTIFY_STATUS_OK) {
+                _isLocked = (state != 0);
+                NSLog(@"iCTRL: lock state at startup = %@", _isLocked ? @"locked" : @"unlocked");
+            }
         }
     }
     return self;
+}
+
+- (BOOL)refreshLockState {
+    if (!_registered) return _isLocked;
+    uint64_t state = UINT64_MAX;
+    if (notify_get_state(_notifyToken, &state) == NOTIFY_STATUS_OK) {
+        _isLocked = (state != 0);
+    }
+    return _isLocked;
 }
 
 - (BOOL)isLocked {

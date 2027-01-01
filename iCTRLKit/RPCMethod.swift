@@ -209,14 +209,18 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "unlock",
-            description: "Wake the screen. This presses Home — it does NOT enter a passcode, so on a passcoded device it wakes the display and then fails after ~8s; the user must unlock by hand. It is also not a way to KEEP the screen awake: it only reacts once the device has already locked, by which point UI automation has broken. For a long unattended run, set 自动锁定/Auto-Lock to Never in Settings instead.",
-            params: [],
-            returns: "{message}"
+            description: "Unlock the device. With a passcode stored (set_unlock_password) this is the same real unlock as unlock_now: wake the screen if dark, swipe up, find the keypad, tap each digit, then confirm the lock state went away. With nothing stored it falls back to the old behaviour — wake the screen by pressing Home, which on a passcoded device leaves it on the lock screen — and says so in reason:no_password. Reads locked / attempted / succeeded so a caller can tell already-unlocked from tried-and-failed. Note this is not a way to KEEP the screen awake: for a long unattended run either set 自动锁定 to Never, or leave auto-lock on and call this when a read comes back device_locked.",
+            params: [
+                RPCParamDef(name: "restore_app", type: "string", required: false, description: "bundle_id to bring to the front once the unlock succeeds. Unlocking lands on the home screen, so the app you meant to drive is gone by then; passing it here saves a follow-up launch_app that often loses the foreground race right after an unlock."),
+                RPCParamDef(name: "relock_after_s", type: "number", required: false, description: "Lock the screen again this many seconds after a successful unlock (max 3600). Off by default — only pass it when the run should leave the phone locked, e.g. unlock for one test then put it back."),
+            ],
+            returns: "{message, locked, attempted, succeeded, reason?, recovery?, restored?, foreground?, relock_after_s?}"
         ),
         RPCMethodDef(
             name: "is_locked",
             description: "Check if the screen is locked",
-            params: [],
+            returns: "{locked, has_password}"
+
             returns: "Lock state boolean"
         ),
         RPCMethodDef(
@@ -237,13 +241,16 @@ struct RPCMethodRegistry {
             name: "unlock_status",
             description: "Read-only: is a passcode stored, how many attempts are left, is the runner locked out, and what did the last attempt do. Never returns the passcode itself.",
             params: [],
-            returns: "{stored, backend, locked, supports, remaining_attempts, locked_out, last_attempt?, note}"
+            returns: "{stored, backend, locked, supports, remaining_attempts, locked_out, last_attempt?, screen_luma?, screen_black?, foreground, note}"
         ),
         RPCMethodDef(
             name: "unlock_now",
             description: "Unlock a locked device with the stored passcode: wake the screen if it is dark, swipe up, find the passcode keys, tap each digit, then confirm the lock state went away. attempted and succeeded are always both present, so a caller can tell never started from tried and the passcode did not take. Needs set_unlock_password first; with nothing stored it returns attempted:false and a reason. Face ID and Touch ID are never bypassed, and the first unlock after a reboot cannot be automated (iOS keeps the Keychain sealed until then) — that returns a hint instead of trying.",
-            params: [],
-            returns: "{attempted, succeeded, reason, locked, detail, elapsed_ms, trail[]}"
+            params: [
+                RPCParamDef(name: "restore_app", type: "string", required: false, description: "bundle_id to bring to the front once the unlock succeeds. Unlocking lands on the home screen, so the app you meant to drive is gone by then; passing it here saves a follow-up launch_app that often loses the foreground race right after an unlock."),
+                RPCParamDef(name: "relock_after_s", type: "number", required: false, description: "Lock the screen again this many seconds after a successful unlock (max 3600). Off by default — only pass it when the run should leave the phone locked, e.g. unlock for one test then put it back."),
+            ],
+            returns: "{attempted, succeeded, reason, locked, detail, elapsed_ms, trail[], restored?, foreground?, relock_after_s?}"
         ),
         RPCMethodDef(
             name: "list_apps",

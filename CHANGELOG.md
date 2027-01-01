@@ -1,3 +1,67 @@
+## 1.0.44（45）
+
+**这一版做的是「手机常态锁着」这件事：锁着的时候，工具得知道自己锁着。**
+
+用法定了：手机平时保持锁屏，只有要测 App 的时候才解锁。此前这条路是断的——Runner 在手机已经锁着的时候被拉起来，它却当成手机是亮的。
+
+### 修：Runner 在锁屏状态下启动，认不出自己锁着
+
+根子在 `LockStateMonitor` 只挂了 `com.apple.springboard.lockstate` 的通知，而通知只在状态「变化」那一刻回调一次。Runner 常常是在手机已经锁着之后才起来的，那次变化早发生过了，回调不会再补一遍，`_isLocked` 就一直停在初值 `NO`：锁着的手机被当成亮着的，读屏读不到东西、点击点不中，最后报出来的是「元素不存在」这种看不出真相的错——然后调用方去查选择器，越查越偏。
+
+- 注册通知成功后立刻 `notify_get_state` 主动问一次，把初值对齐到真实状态，并写一条启动日志（`lock state at startup = locked/unlocked`）。
+- 新增 `refreshLockState`：随时可以主动再问一次，用于「刚做完一个会改变锁屏状态的动作、又想立刻拿到确定答案」的地方。
+
+### 新增：锁屏时动作类方法直接说 `device_locked`
+
+锁着的时候点、划、输、开 App 全都打在锁屏界面上，什么也做不成，但报出来的是「元素不存在」「点不到」。现在 `dispatch` 进门先看锁屏状态，命中就直接返回：
+
+```
+-32001 device_locked: the phone is on the lock screen, so tap has nothing to act on.
+        Call unlock first (set_unlock_password once beforehand); unlock_status says
+        whether a password is stored and how many attempts are left.
+```
+
+`data` 里带 `reason: device_locked`、`recovery: unlock`、`locked: true`，一眼看得出该干什么。
+
+拦的是动作类：`tap` / `double_tap` / `long_press` / `swipe` / `page*` / `scroll_*` / `type*` / `clear_text` / `drag` / `gesture` / `find_and_tap` / `press` / `launch_app` / `activate_app` / `terminate_app` / `screen_text` / `ocr` / `set_autolock` / `set_idle_timer` / `pasteboard_get` / `wait_change`。
+
+**读类故意不拦**（`elements` / `page_source` / `screenshot`）——锁屏界面本身也能读，有些检查恰恰是要看它。锁屏相关的方法（`unlock` / `lock` / `is_locked`）更不能拦，否则就没有出路了。
+
+### 修：`unlock` 以前只按两下 HOME，其实没解开
+
+旧的 `unlock` 只按 HOME 把屏点亮：手机上设了密码就停在锁屏界面，而它照样返回成功。调用方以为解开了，接着的每一步都打在锁屏界面上。
+
+现在 `unlock` 和 `unlock_now` 走同一条路：
+
+- 已经没锁 → `Screen already unlocked`，`attempted: false`、`succeeded: true`。
+- 锁着且有密码 → 真解（点亮 → 上滑 → 找键盘 → 输密码 → 确认锁屏解除）。
+- 锁着但没存密码 → 退回原来的唤醒行为，并明确 `reason: no_password`、`recovery: set_unlock_password`、`succeeded: false`，不再假装成功。
+
+### 新增：`unlock_status` 带亮度与前台
+
+锁着其实有两种、处理方式不同：屏是黑的（要先点亮）和屏亮着停在锁屏界面（直接上滑输密码）。以前调用方要另外问一次 `get_brightness` 才知道面对的是哪一种，现在一次带出：
+
+- `screen_luma`（0~1）与 `screen_black`（`luma < 0.06`），只在锁屏时读，不锁就不截这张图。
+- `foreground`：现在前台是谁。
+
+### 新增：`unlock_now` 可带 `restore_app` 与 `relock_after_s`（都可选）
+
+解锁完停在主屏，调用方接下来要操作的那个 App 已经不在了；再补一次 `launch_app` 常常在锁屏刚解除时抢不到前台。
+
+- `restore_app: "<bundle_id>"`：解成功后把这个 App 拉回前台，返回 `restored` 与 `foreground`。
+- `relock_after_s: <秒>`（上限 3600）：解成功这么多秒后自动锁回去，返回 `relock_after_s`。**默认不锁**——解锁的时候人可能正拿着手机在用，自动回锁只能是显式要的。
+
+### 修：`is_locked` 拿的是确切答案
+
+这个方法就是用来要一个确切值的，不该拿一个可能还没被通知刷新的旧缓存回答。现在它主动 `refreshLockState`，并顺手带出 `has_password`——调用方能一次判断「锁着，且我有没有本事解开」。
+
+### 没变的红线
+
+- 密码只进 Keychain（after first unlock、this device only）与内存各一份，不回显、不进日志 / `page_source` / `elements` / 错误消息。
+- 连续失败 2 次即停。
+- 点亮屏幕只在亮度低时才按电源键（同一颗键，亮着按就熄了）。
+- Face ID / Touch ID 不绕；重启后首次解锁不尝试；字母数字键盘报 `unsupported_keyboard`。
+
 ## 1.0.43（44）
 
 **这一版只做一件事：把「6 秒超时」的根子拔掉——快路径写好了却一直排在整树快照后面，等于没写。**
