@@ -1,3 +1,36 @@
+## 1.0.47（48）
+
+**这一版修「卡在 keypad 阶段、61 秒才收尾」。**
+
+### 根因：不是找不到键，是每次属性读取都要走一趟往返
+
+1.0.46 直接调 `unlock_now`：日志停在 `unlock stage: keypad`，RPC 40 秒超时返回空，
+到 61 秒才收尾（`unlock_now 61075ms`），locked 仍为 true。人眼看到上滑成功、
+密码键盘弹出，之后没有任何动作，过一会儿黑屏。
+
+问题不在命名匹配，而在查询方式。`keys` / `buttons` / `descendants` 返回的是「元素绑定」，
+读每个元素的 `label` / `identifier` / `value` 各是一次往返；SpringBoard 的树又大，
+几百个元素叠起来就是几千次往返，一分钟的时间全花在这里——后面
+`usedBeforeTyping > 4.6` 的预算保护根本执行不到。
+
+### 改：一次快照 + 纯本地遍历 + 坐标点按
+
+- `keypadSnapshot()`：一次 `snapshot()` 把整棵树取回来，在本地递归找数字键，
+  记下每个键的屏幕坐标（`frame` 中点）、节点数、屏上有字元素的摘要（最多 24 条）。
+  快照抛的是 `NSException`，`try?` 接不住，走 `ForegroundApp.safeSnapshot`。
+- 数字键一律按坐标点：`FastActionHandler.tapSequence` 合成连点，1.2 秒没解锁就回退
+  `tapPoints` 逐点 `coordinate.tap()`。不再把键「查回来」再点。
+- 上滑最多两次，且额外压一道时间闸：累计超过 4 秒就带着诊断返回，不让调用方等到超时。
+- 日志多两行：`unlock stage` 区域新增 `snapshot <ms>ms nodes=<n> keys=<k>`，下次一眼能看出快照本身慢不慢。
+
+### 回归点
+
+- 直接 `unlock_now`：应看到 `snapshot` 行与 `unlock stage: type`，`elapsed_ms` 明显小于 6 秒。
+- 仍失败时看 `snapshot_ms` / `tree_nodes` / `screen_digest`：0 节点是快照读不到（可见性问题），
+  有节点但没数字是键名不同（命名问题）。
+- 密码红线不变：只进 Keychain 与内存，不回显、不进日志/elements/page_source/错误消息；
+  连续失败 2 次即停；字母数字键盘报 `unsupported_keyboard`。
+
 ## 1.0.46（47）
 
 **这一版修「键盘明明弹出来了，却说没有键盘」。**

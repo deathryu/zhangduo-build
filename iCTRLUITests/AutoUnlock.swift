@@ -266,69 +266,74 @@ extension ActionHandler {
 
         // 2) 上滑到密码键盘。
         //
-        // 每一次查询都是一整棵树，反复查会把预算吃光：1.0.45 就是两轮
-        // `waitFor` 轮询把 7.7~8.6 秒花在查询上，人眼看着键盘弹出来又自己收回去。
-        // 这里改成滑一次、等一次、查一次，最多两次。
+        // 1.0.45 是两轮 `waitFor` 轮询把 7.7~8.6 秒花在查询上，人眼看着键盘弹出来又自己收回去。
         iCTRLUITests.logBuffer.append("🔓 unlock stage: keypad")
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        var keys = passcodeKeys(springboard)
+
+        // 一次快照读锁屏页；没有数字键才上滑，最多滑两次。
+        // 不再用 keys/buttons/descendants 这类查询：query 返回的是「绑定」，
+        // 每读一个元素的 label/identifier/value 都是一次往返，SpringBoard 树又大，
+        // 累计能把 6 秒预算撑到一分钟（真机实测 61 秒才收尾）。
+        // snapshot 是一趟把树整个取回来，之后全在本地读，成本有上限。
+        var pad = keypadSnapshot(springboard)
+        iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count)")
         var swipes = 0
-        while keys.isEmpty && swipes < 2 {
+        // 快照本身也可能慢（SpringBoard 树大），所以上滑两轮之外再压一道时间闸：
+        // 累计超过 4 秒就带着诊断返回，绝不让调用方等到超时后才收到结果。
+        while pad.points.isEmpty && swipes < 2 && Date().timeIntervalSince(startedAt) < 4.0 {
             swipeUpOnLockScreen(springboard)
             swipes += 1
             trail.append("swipe-up")
-            Thread.sleep(forTimeInterval: swipes == 1 ? 0.35 : 0.50)
-            // 滑动期间屏幕自己熄了就补一次点亮：黑着屏上滑不生效。
+            Thread.sleep(forTimeInterval: swipes == 1 ? 0.45 : 0.60)
             if let luma = averageLuma(), luma < 0.06 {
                 monitor.wakeScreen()
                 trail.append("woke-screen-again")
                 Thread.sleep(forTimeInterval: 0.30)
             }
-            keys = passcodeKeys(springboard, deep: swipes == 2)
+            pad = keypadSnapshot(springboard)
+            iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count)")
         }
-        if keys.isEmpty {
-            // 这期间手机可能被 Face ID 或人解开了：先复核，别把已经解开说成没键盘。
+        if pad.points.isEmpty {
             if !monitor.refreshLockState() {
                 return (reply(true, true, "unlocked",
-                    "The screen was unlocked before any keypad appeared (Face ID, or someone unlocked it), so no digits were typed.",
-                    extra: ["swipes": .int(swipes), "key_mode": .string("none")]), nil)
+                    "No keypad was found, but the lock state says the screen is already unlocked: Face ID or a human got there first, so there was nothing to type.",
+                    extra: ["swipes": .int(swipes)]), nil)
             }
-            let nodes = treeNodes(springboard)
-            return (reply(true, false, "no_keypad",
-                nodes == 0
-                    ? "SpringBoard's accessibility tree came back empty (\(nodes) nodes), so the keypad could not be seen at all: this is a snapshot-visibility problem, not a key-name mismatch. Nothing was typed."
-                    : "The keypad is not in the tree we can see (\(nodes) nodes visible): either the swipe did not reach it, the keys carry no digit in label/identifier/value, or this is not the plain numeric passcode screen. Nothing was typed; screen_digest lists what the tree did contain.",
+            let why = pad.nodes == 0
+                ? "The snapshot came back with 0 nodes: the lock screen tree was not readable at all, so this is a visibility problem rather than a naming one, and screen_digest is empty for the same reason."
+                : "The tree has \(pad.nodes) nodes but none carries a digit in label / identifier / value. Either this is not the plain numeric keypad, or the keys are named differently. screen_digest shows what was actually there."
+            return (reply(true, false, "no_keypad", why,
                 extra: ["swipes": .int(swipes),
-                        "tree_nodes": .int(nodes),
-                        "screen_digest": .array(screenDigest(springboard))]), nil)
+                        "tree_nodes": .int(pad.nodes),
+                        "screen_digest": .array(pad.digest),
+                        "snapshot_ms": .int(pad.ms)]), nil)
         }
 
         // 3) 按键。密码只在内存里过一遍，不进 trail、不进日志。
-        //    优先用坐标一次合成连点：一个事件记录里排完 6 下，比逐个元素 tap
-        //    少 5 次 testmanagerd 往返（每次约 0.3s）。这是把总耗时压进调用方
-        //    6 秒超时的关键。合成事件若锁屏不收，回退逐个元素 tap，与旧版一致。
         iCTRLUITests.logBuffer.append("🔓 unlock stage: type")
-        // 按键前先看一眼时间：调用方 6 秒就超时，晚于这个点再按键，
-        // 结果只会变成一个 TIMEOUT，等于白解。这里提前收尾，把做到哪一步说清楚。
         let usedBeforeTyping = Date().timeIntervalSince(startedAt)
         if usedBeforeTyping > 4.6 {
             if !monitor.refreshLockState() {
                 return (reply(true, true, "unlocked",
-                    "The screen got unlocked while the keypad was being located, so no digits were typed.",
-                    extra: ["key_mode": .string("none")]), nil)
+                    "Typing was skipped because finding the keypad used \(Int(usedBeforeTyping * 1000))ms, but by then the screen was already unlocked, by Face ID or by hand.",
+                    extra: ["elapsed_ms": .int(Int(usedBeforeTyping * 1000))]), nil)
             }
             return (reply(true, false, "running_late",
-                "Ran out of the caller's time budget before typing: \(Int(usedBeforeTyping * 1000)) ms already spent finding the keypad. Nothing was typed. Call again: the keypad is usually still up the second time, and a repeat call spends far less on the swipe.",
-                extra: ["stage": .string("before-type"), "key_mode": .string("none")]), nil)
+                "Finding the keypad used \(Int(usedBeforeTyping * 1000))ms of the caller's timeout, so nothing was typed on purpose: typing this late would land after the caller had already given up. The keypad is usually still on screen — call unlock_now again and this second run is faster.",
+                extra: ["stage": .string("before-type"), "key_mode": .string("none"),
+                        "elapsed_ms": .int(Int(usedBeforeTyping * 1000))]), nil)
         }
+
+        // 数字键按屏幕坐标点：快照里拿到的 frame 就是它现在的位置，
+        // 不用再把元素查回来（那也是往返）。
         var keyPoints: [CGPoint] = []
         for ch in password {
-            guard let key = keys[String(ch)] else {
+            guard let p = pad.points[String(ch)] else {
                 return (reply(true, false, "key_missing",
                     "The keypad has no '\(ch)' key, so this passcode screen is not a plain numeric keypad. Stopped after \(keyPoints.count) keys.",
-                    extra: ["digits_entered": .int(keyPoints.count)]), nil)
+                    extra: ["digits_entered": .int(keyPoints.count),
+                            "keys_found": .int(pad.points.count)]), nil)
             }
-            keyPoints.append(CGPoint(x: key.frame.midX, y: key.frame.midY))
+            keyPoints.append(p)
         }
         var tapped = 0
         var keyMode = "sequence"
@@ -337,23 +342,14 @@ extension ActionHandler {
             tapped = keyPoints.count
             // 合成连点没有回执：等一小会儿看锁屏有没有解除，没解除就当没送达。
             if !waitFor(1.2, until: { !monitor.refreshLockState() }) {
-                keyMode = "element"
-                tapped = 0
-                for ch in password {
-                    guard let key = keys[String(ch)] else { break }
-                    key.tap()
-                    tapped += 1
-                    Thread.sleep(forTimeInterval: 0.10)
-                }
+                keyMode = "coordinate"
+                tapPoints(keyPoints, on: springboard)
+                tapped = keyPoints.count
             }
         } else {
-            keyMode = "element"
-            for ch in password {
-                guard let key = keys[String(ch)] else { break }
-                key.tap()
-                tapped += 1
-                Thread.sleep(forTimeInterval: 0.10)
-            }
+            keyMode = "coordinate"
+            tapPoints(keyPoints, on: springboard)
+            tapped = keyPoints.count
         }
         trail.append("tapped")
 
@@ -457,52 +453,51 @@ extension ActionHandler {
         start.press(forDuration: 0.05, thenDragTo: end)
     }
 
-    /// 锁屏密码键盘的数字键，按 label 收成 [数字: 元素]。
+    /// 一次快照把锁屏页读成：数字键的屏幕坐标、节点数、屏上有字元素的摘要。
     ///
-    /// 只认 `buttons` 是不够的：锁屏密码键盘的数字键很可能落在
-    /// `XCUIElementTypeKey`，而 `buttons` 一个都匹配不到——人眼看见键盘弹出来、
-    /// 返回却是 `no_keypad`，就是这个原因。这里按代价递增分三轮：
-    ///
-    /// 1. `keys` + `buttons` 按 label 精确匹配（系统侧过滤，最快）；
-    /// 2. 两类全量遍历，label / identifier / value 三者都认（identifier 形如
-    ///    `keypad-1` 也能取到数字）；
-    /// 3. `deep` 为真时才扫 `otherElements`——它最慢，只在前面都没结果时走。
-    private func passcodeKeys(_ springboard: XCUIApplication, deep: Bool = false) -> [String: XCUIElement] {
-        let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
-        var map: [String: XCUIElement] = [:]
+    /// 为什么不用 `springboard.keys` / `buttons` / `descendants`：query 返回的是
+    /// 「元素绑定」，读每个元素的 label / identifier / value 都要各走一次往返。
+    /// SpringBoard 的树又大，几百个元素几下就是几千次往返——真机上 `unlock_now`
+    /// 卡在 keypad 阶段 61 秒，就是这么来的。`snapshot()` 一趟把整棵树取回来，
+    /// 之后全在本地读，成本有上限，还顺手把诊断信息一起带出来。
+    private func keypadSnapshot(_ springboard: XCUIApplication)
+        -> (points: [String: CGPoint], nodes: Int, digest: [JSONValue], ms: Int) {
+        let started = Date()
+        var points: [String: CGPoint] = [:]
+        var digest: [JSONValue] = []
+        var nodes = 0
+        let limit = 4000
 
-        func harvest(_ pool: XCUIElementQuery) {
-            for element in pool.allElementsBoundByIndex {
-                guard let digit = ActionHandler.digitOf(element) else { continue }
-                if map[digit] == nil { map[digit] = element }
+        func walk(_ node: XCUIElementSnapshot) {
+            guard nodes < limit else { return }
+            nodes += 1
+            let label = node.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ident = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = ((node.value as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let digit = ActionHandler.digitFrom(label: label, identifier: ident, value: value),
+               points[digit] == nil {
+                points[digit] = CGPoint(x: node.frame.midX, y: node.frame.midY)
             }
+            if digest.count < 24, !(label.isEmpty && ident.isEmpty && value.isEmpty) {
+                digest.append(.object([
+                    "label": .string(String(label.prefix(40))),
+                    "id": .string(String(ident.prefix(40))),
+                    "y": .int(Int(node.frame.midY)),
+                ]))
+            }
+            for child in node.children { walk(child) }
         }
 
-        let predicate = NSPredicate(format: "label IN %@", digits)
-        harvest(springboard.keys.matching(predicate))
-        harvest(springboard.buttons.matching(predicate))
-        if map.count >= 10 { return map }
-
-        harvest(springboard.keys)
-        harvest(springboard.buttons)
-        if map.count >= 10 || !deep { return map }
-
-        harvest(springboard.otherElements)
-        if map.count >= 10 { return map }
-
-        // 最后一张网：不限类型全扫一遍。只在前面都没凑齐时走，锁屏页元素不多。
-        for element in springboard.descendants(matching: .any).allElementsBoundByIndex {
-            guard let digit = ActionHandler.digitOf(element) else { continue }
-            if map[digit] == nil { map[digit] = element }
+        // snapshot 抛的是 NSException，try? 接不住，必须走 ObjC 包装。
+        if let root = ForegroundApp.safeSnapshot(ofElement: springboard) as? XCUIElementSnapshot {
+            walk(root)
         }
-        return map
+        return (points, nodes, digest, Int(Date().timeIntervalSince(started) * 1000))
     }
 
-    /// 元素上的数字：label、identifier、value 都看。
-    /// identifier 允许 `keypad-1` / `PasscodeKey3` 这类前缀写法。
-    private static func digitOf(_ element: XCUIElement) -> String? {
-        let candidates = [element.label, element.identifier, (element.value as? String) ?? ""]
-        for text in candidates {
+    /// 元素上的数字：label、identifier、value 都看，允许 `keypad-1` 这类前缀写法。
+    private static func digitFrom(label: String, identifier: String, value: String) -> String? {
+        for text in [label, identifier, value] {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
             if trimmed.count == 1, let ch = trimmed.first, ch.isNumber { return String(ch) }
@@ -517,33 +512,16 @@ extension ActionHandler {
         return nil
     }
 
-    /// SpringBoard 这棵树里有几个节点。为 0 说明快照根本没覆盖锁屏键盘，
-    /// 那是「读不到」而不是「键位对不上」，两种修法完全不同，所以单独报出来。
-    private func treeNodes(_ springboard: XCUIApplication) -> Int {
-        springboard.descendants(matching: .any).count
-    }
-
-    /// 失败时把屏上有字的东西摘要几条回去：下次不用再猜键盘长什么样。
-    private func screenDigest(_ springboard: XCUIApplication, limit: Int = 24) -> [JSONValue] {
-        var out: [JSONValue] = []
-        for element in springboard.descendants(matching: .any).allElementsBoundByIndex {
-            if out.count >= limit { break }
-            let label = element.label.trimmingCharacters(in: .whitespacesAndNewlines)
-            let ident = element.identifier
-            let value = (element.value as? String) ?? ""
-            if label.isEmpty && ident.isEmpty && value.isEmpty { continue }
-            let frame = element.frame
-            out.append(.object([
-                "label": .string(String(label.prefix(24))),
-                "id": .string(String(ident.prefix(32))),
-                "value": .string(String(value.prefix(16))),
-                "y": .int(Int(frame.midY))
-            ]))
+    /// 按屏幕坐标逐点点击。合成连点失败时的回退路径。
+    private func tapPoints(_ points: [CGPoint], on springboard: XCUIApplication, gap: TimeInterval = 0.10) {
+        for p in points {
+            let c = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+                .withOffset(CGVector(dx: p.x, dy: p.y))
+            c.tap()
+            Thread.sleep(forTimeInterval: gap)
         }
-        return out
     }
 
-    /// 轮询到条件成立或超时。返回最终判定，不是「等到超时就算成功」。
     private func waitFor(_ seconds: TimeInterval, until predicate: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
