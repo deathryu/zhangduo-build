@@ -277,15 +277,20 @@ extension ActionHandler {
         // snapshot 是一趟把树整个取回来，之后全在本地读，成本有上限。
         iCTRLUITests.logBuffer.append("🔓 tune \(UnlockTuning.summary())")
         var pad = keypadSnapshot(springboard)
-        iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count)")
+        iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count) sig=\(String(pad.sig.prefix(70)))")
         var swipes = 0
-        // 盲点模式下「找不到数字元素」是常态（键盘在 secure 上下文里），所以不能再用
-        // 它当重滑条件：重滑会把刚弹出的键盘推走，真机上表现为越滑越远、最后滑到通知中心。
         let blind = UnlockTuning.keypadBlind != 0
-        let swipeLimit = blind ? Swift.min(UnlockTuning.swipeMax, 1) : UnlockTuning.swipeMax
-        // 快照本身也可能慢（SpringBoard 树大），所以上滑两轮之外再压一道时间闸：
-        // 累计超过 4 秒就带着诊断返回，绝不让调用方等到超时后才收到结果。
-        while pad.points.isEmpty && swipes < swipeLimit && Date().timeIntervalSince(startedAt) < UnlockTuning.snapshotGate {
+        // 盲点模式下「找不到数字元素」是常态（键盘在 secure 上下文里），不能拿它当重滑条件。
+        // 改用「页面指纹有没有变」当条件，一变就停：
+        //   1.0.48 的教训：读不到就再滑，把刚弹出的键盘又推回锁屏页，越滑越远直到通知中心。
+        //   1.0.49 的教训：固定只滑一次就盲点，而那一次根本没滑上去，6 个点全按在锁屏页上，
+        //   报 wrong_password，白耗一次失败次数（连续 2 次就锁定）。
+        // 于是规则改成：滑 → 比对指纹 → 变了才算到密码页；一直没变就一个字都不输入。
+        var pageChanged = false
+        while swipes < UnlockTuning.swipeMax
+            && Date().timeIntervalSince(startedAt) < UnlockTuning.snapshotGate
+            && (blind ? !pageChanged : pad.points.isEmpty) {
+            let beforeSig = pad.sig
             swipeUpOnLockScreen(springboard, attempt: swipes + 1)
             swipes += 1
             trail.append("swipe-up")
@@ -296,7 +301,28 @@ extension ActionHandler {
                 Thread.sleep(forTimeInterval: UnlockTuning.wakeSettle)
             }
             pad = keypadSnapshot(springboard)
-            iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count)")
+            iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count) changed=\(pad.sig != beforeSig) sig=\(String(pad.sig.prefix(70)))")
+            if blind && pad.sig != beforeSig {
+                pageChanged = true
+                trail.append("page-changed")
+            }
+        }
+        // 盲点的前置条件：屏幕上真的已经不是原来那一屏了。少了这一步就是 1.0.49 那个 bug。
+        if blind && !pageChanged {
+            return (reply(true, false, "screen_unchanged",
+                "Nothing was typed on purpose: the lock screen did not change after \(swipes) swipe(s), so the passcode keypad is not on screen, and tapping where the digits would be only burns a failed attempt. Check the swipe: from_y 0.88 / to_y 0.15 / velocity 0 / hold_s 0.12 / hold_end_s 0.15 are the gentlest set. Then set unlock_dry_run = 1 and run again to confirm the keypad page shows up before anything is typed.",
+                extra: ["swipes": .int(swipes),
+                        "tree_nodes": .int(pad.nodes),
+                        "screen_digest": .array(pad.digest),
+                        "snapshot_ms": .int(pad.ms)]), nil)
+        }
+        // 滑过头会落到通知中心：那也是「页面变了」，但按下去只会点到通知。
+        if blind && pageChanged && pad.sig.contains("通知中心") {
+            return (reply(true, false, "swipe_went_to_notifications",
+                "The swipe carried the lock screen into Notification Centre instead of the passcode keypad, so nothing was typed. The drag is too long or too fast: raise unlock_swipe_to_y (larger means shorter drag) and lower unlock_swipe_velocity.",
+                extra: ["swipes": .int(swipes),
+                        "tree_nodes": .int(pad.nodes),
+                        "screen_digest": .array(pad.digest)]), nil)
         }
         if !blind && pad.points.isEmpty {
             if !monitor.refreshLockState() {
@@ -374,21 +400,55 @@ extension ActionHandler {
                 keyPoints.append(p)
             }
         }
-        var tapped = 0
-        var keyMode = "sequence"
-        let keyPad = FastActionHandler(app: springboard)
-        if keyPad.tapSequence(keyPoints, gap: UnlockTuning.tapGap) {
-            tapped = keyPoints.count
-            // 合成连点没有回执：等一小会儿看锁屏有没有解除，没解除就当没送达。
-            if !waitFor(UnlockTuning.tapVerify, until: { !monitor.refreshLockState() }) {
-                keyMode = "coordinate"
-                tapPoints(keyPoints, on: springboard)
-                tapped = keyPoints.count
+        // 干跑：只滑、只算坐标，一个键都不按。用来确认「滑到位了、坐标算对了」，
+        // 且不消耗任何失败次数——连续两次错就锁，这种确认不能靠真按。
+        if UnlockTuning.dryRun != 0 {
+            var preview: [JSONValue] = []
+            for (index, point) in keyPoints.enumerated() {
+                preview.append(.object([
+                    "i": .int(index),
+                    "x": .int(Int(point.x)),
+                    "y": .int(Int(point.y)),
+                ]))
             }
-        } else {
-            keyMode = "coordinate"
-            tapPoints(keyPoints, on: springboard)
-            tapped = keyPoints.count
+            return (reply(false, false, "dry_run_ready",
+                "Dry run: the lock screen changed after \(swipes) swipe(s) and \(keyPoints.count) key coordinates were computed, but nothing was typed because unlock_dry_run is on. Turn it back to 0 to actually unlock.",
+                extra: ["swipes": .int(swipes),
+                        "tree_nodes": .int(pad.nodes),
+                        "dots": .int(pad.dots),
+                        "key_coords": .array(preview),
+                        "page_sig": .string(String(pad.sig.prefix(200)))]), nil)
+        }
+
+        // 逐位点，不再用合成连点。
+        // 真机现象：6 位密码只亮 5 个圆点，把间隔调到 0.25 秒依旧。
+        // 原因是合成连点之间没有真正的时间间隔：相邻两次落在同一位置的点击会被
+        // iOS 判成双击，双击只算一次输入；也可能在 SpringBoard 上直接丢事件。
+        // 现在一次一点，同一位号码重复出现时把间隔再拉长，并逐位回读圆点数。
+        var tapped = 0
+        var keyMode = "step"
+        var tapLog: [String] = []
+        var lastPoint: CGPoint?
+        for (index, point) in keyPoints.enumerated() {
+            if let last = lastPoint {
+                let same = abs(last.x - point.x) < 1.0 && abs(last.y - point.y) < 1.0
+                Thread.sleep(forTimeInterval: same ? UnlockTuning.tapSameGap : UnlockTuning.tapGap)
+            }
+            springboard.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+                .withOffset(CGVector(dx: point.x, dy: point.y))
+                .tap()
+            tapped += 1
+            lastPoint = point
+            // 点完立刻回读一次：丢的是第几位、丢在哪一步，日志里直接看得到。
+            var dots = -1
+            if UnlockTuning.tapProbe != 0 {
+                let probe = keypadSnapshot(springboard)
+                dots = probe.dots
+                pad = probe
+            }
+            let line = "i=\(index) at=(\(Int(point.x)),\(Int(point.y))) dots=\(dots)"
+            tapLog.append(line)
+            iCTRLUITests.logBuffer.append("🔓 tap \(line)")
         }
         trail.append("tapped")
 
@@ -454,7 +514,8 @@ extension ActionHandler {
         iCTRLUITests.logBuffer.append("🔒 unlock_now failed (\(failures)/\(UnlockVault.maxFailures))")
         return (reply(true, false, "wrong_password",
             "Typed \(tapped) digits and the screen stayed locked. That is \(failures) of \(UnlockVault.maxFailures) allowed failures; the count resets on a successful unlock or on set_unlock_password.",
-            extra: ["digits_entered": .int(tapped), "key_mode": .string(keyMode)]), nil)
+            extra: ["digits_entered": .int(tapped), "key_mode": .string(keyMode),
+                    "tap_log": .array(tapLog.map { .string($0) })]), nil)
     }
 
     // MARK: 自动解锁的零件
@@ -544,10 +605,12 @@ extension ActionHandler {
     /// 卡在 keypad 阶段 61 秒，就是这么来的。`snapshot()` 一趟把整棵树取回来，
     /// 之后全在本地读，成本有上限，还顺手把诊断信息一起带出来。
     private func keypadSnapshot(_ springboard: XCUIApplication)
-        -> (points: [String: CGPoint], nodes: Int, digest: [JSONValue], ms: Int) {
+        -> (points: [String: CGPoint], nodes: Int, digest: [JSONValue], sig: String, dots: Int, ms: Int) {
         let started = Date()
         var points: [String: CGPoint] = [:]
         var digest: [JSONValue] = []
+        var sigParts: [String] = []
+        var dots = 0
         var nodes = 0
         let limit = 4000
 
@@ -561,6 +624,16 @@ extension ActionHandler {
                points[digit] == nil {
                 points[digit] = CGPoint(x: node.frame.midX, y: node.frame.midY)
             }
+            // 页面指纹：只取 label / identifier，不含坐标，用来判断「屏幕还是不是原来那一屏」。
+            // 它比节点数稳：锁屏页和密码页的节点数可能只差几个，文本差别却是明显的。
+            if sigParts.count < 40, !(label.isEmpty && ident.isEmpty) {
+                sigParts.append(label.isEmpty ? ident : label)
+            }
+            // 圆点数：密码页每输入一位就多一个圆点。读得到就读，读不到就是 0，
+            // 至少能区分「压根没输进去」和「输进去了但数量不对」。
+            let dotChars = "●•○◉"
+            dots += Swift.max(label.filter { dotChars.contains($0) }.count,
+                              value.filter { dotChars.contains($0) }.count)
             if digest.count < 24, !(label.isEmpty && ident.isEmpty && value.isEmpty) {
                 digest.append(.object([
                     "label": .string(String(label.prefix(40))),
@@ -575,7 +648,7 @@ extension ActionHandler {
         if let root = ForegroundApp.safeSnapshot(ofElement: springboard) as? XCUIElementSnapshot {
             walk(root)
         }
-        return (points, nodes, digest, Int(Date().timeIntervalSince(started) * 1000))
+        return (points, nodes, digest, "\(nodes):" + sigParts.joined(separator: "/"), dots, Int(Date().timeIntervalSince(started) * 1000))
     }
 
     /// 元素上的数字：label、identifier、value 都看，允许 `keypad-1` 这类前缀写法。

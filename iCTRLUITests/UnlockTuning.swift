@@ -48,7 +48,9 @@ enum UnlockTuning {
     /// 节点，`screen_digest` 全是锁屏页或通知中心，从来没有数字 label。
     /// 可是截图能截到键盘、人眼也看得到。所以「找不到键盘」不是命名问题，
     /// 是它压根不在可读树里；继续调手势或加命名前缀都是白费。
+    /// 1 = 只验证「上滑后确实到了密码页 + 坐标算得对」，不输入、不计失败。
     static var keypadBlind: Int { i("unlock_keypad_blind", 1, 0, 1) }
+    static var dryRun: Int { i("unlock_dry_run", 0, 0, 1) }
     /// 第 1 列（1/4/7）圆心的 x，屏幕点、左上原点。
     static var keypadLeftX: Double { d("unlock_keypad_left_x", 99.0, 0, 4000) }
     /// 列间距，三列等距。
@@ -72,9 +74,13 @@ enum UnlockTuning {
     // MARK: - 按键与等待
 
     /// 相邻两位密码之间的间隔。
+    /// 同一位号码连续出现时的间隔。合成连点会把两次同位置点击判成双击，双击只算一次输入。
     static var tapGap: Double { d("unlock_tap_gap_s", 0.08, 0.02, 0.60) }
+    static var tapSameGap: Double { d("unlock_tap_same_gap_s", 0.45, 0.05, 1.50) }
     /// 合成连点后等多久看锁屏有没有解开，没解开就回退到逐点坐标点。
+    /// 1 = 每点一位回读一次圆点数，写进日志和返回；0 = 不回读，省时间。
     static var tapVerify: Double { d("unlock_tap_verify_s", 1.2, 0.2, 6) }
+    static var tapProbe: Int { i("unlock_tap_probe", 1, 0, 1) }
     /// 最后一位输完后等多久判定解锁结果。
     static var unlockWait: Double { d("unlock_wait_s", 2.5, 0.3, 10) }
 
