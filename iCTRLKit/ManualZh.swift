@@ -69,7 +69,7 @@ enum ManualZh {
             "读屏与感知",
             #"{"jsonrpc":"2.0","id":1,"method":"page_source","params":{"visible_only":true,"max_elements":300}}"#),
         "screen_text": Entry(
-            "OCR 读屏上文字，补树里没有的（图片里的字）。",
+            "OCR 读屏上文字，补树里没有的（图片里的字）。给 region（\"x,y,w,h\"，屏幕点）就只读其中一块，返回坐标仍按整屏算。",
             "读屏与感知"),
         "screenshot": Entry(
             "截屏返回 base64 JPEG/PNG，只在树里找不到元素或要看视觉细节时用。",
@@ -152,6 +152,10 @@ enum ManualZh {
             "系统",
             #"{"jsonrpc":"2.0","id":1,"method":"set_idle_timer","params":{"disabled":true}}"#),
         "pasteboard_get": Entry("读剪贴板。", "系统"),
+        "set_autolock": Entry(
+            "把系统「设置 → 显示与亮度 → 自动锁定」改成指定值（never/30s/1min…），真常亮，Runner 退后台也有效；只动这一个开关，改完回读确认，读不回来就 applied=false 并说明原因。",
+            "系统",
+            #"{"jsonrpc":"2.0","id":1,"method":"set_autolock","params":{"value":"never"}}"#),
 
         // ── 脚本 ─────────────────────────────────────────────────────
         "script.list": Entry(

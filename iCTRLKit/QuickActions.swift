@@ -40,6 +40,11 @@ extension JSONRPCServer {
             params: "on=1|0（默认 1，=关闭自动锁屏/常亮）",
             examples: ["?action=idle&on=1", "?action=idle&on=0"]),
         QuickActionSpec(
+            name: "autolock", rpc: "set_autolock", auth: "none",
+            params: "value=never|30s|1min|2min|3min|4min|5min（默认 never；永不 / 30 秒 / 1 分钟 也认），"
+                + "可选 restore_app=1|0（默认 1，改完回到原来的 App）",
+            examples: ["?action=autolock&value=never", "?action=autolock&value=2min"]),
+        QuickActionSpec(
             name: "status", rpc: "status", auth: "none",
             params: "(none)",
             examples: ["?action=status"]),
@@ -76,6 +81,17 @@ extension JSONRPCServer {
             let on = ["1", "true", "yes", "on"].contains(raw)
             params["disabled"] = .bool(on)
             debounceKey = "idle|\(on)"
+
+        case "autolock":
+            let raw = (q["value"] ?? q["v"] ?? "never")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            params["value"] = .string(raw.isEmpty ? "never" : raw)
+            if let flag = q["restore_app"] ?? q["restore"] {
+                let f = flag.lowercased()
+                params["restore_app"] = .bool(["1", "true", "yes", "on"].contains(f))
+            }
+            // 设置页动作不做幂等回放：重复「改成永不」没意义，失败也不该被 0.7s 缓存挡住。
+            debounceKey = ""
 
         case "status":
             debounceKey = ""

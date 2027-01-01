@@ -71,6 +71,13 @@ struct ActionCommand {
     var interactiveOnly: Bool?
     /// elements: cap on returned nodes.
     var max: Int?
+    // 系统设置页自动化（B 方案：真常亮）
+    /// set_autolock: never / 30s / 1min / 2min / 3min / 4min / 5min（永不 / 30 秒 / 1 分钟…也认）。
+    var autolockValue: String?
+    /// set_autolock: 改完是否回到调用前的前台 App（默认 true）。
+    var restoreApp: Bool?
+    // 区域 OCR：只识别这一块（屏幕点，"x,y,w,h"）；给了就裁剪后再识别。
+    var region: String?
 
     init(method: String, params: [String: JSONValue]?) {
         self.name = method
@@ -131,6 +138,9 @@ struct ActionCommand {
         self.allowOcr = params?["allow_ocr"]?.boolValue
         self.interactiveOnly = params?["interactive_only"]?.boolValue
         self.max = params?["max"]?.intValue
+        self.autolockValue = params?["value"]?.stringValue
+        self.restoreApp = params?["restore_app"]?.boolValue
+        self.region = params?["region"]?.stringValue
         self.rawParams = params
     }
 }

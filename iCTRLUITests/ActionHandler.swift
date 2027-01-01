@@ -98,7 +98,7 @@ class ActionHandler {
             refStore.removeValue(forKey: refId)
             return (nil, JSONRPCError(code: -32602, message:
                 "ref '\(refId)' is unknown or expired (refs live 1 hour) — nothing was tapped. " +
-                "Re-find it with find_element/scroll_to_element.", data: nil))
+                "Re-find it with elements / find_element (if it is off-screen, page_down or swipe until it shows).", data: nil))
         }
 
         // Unlike snapshotPrecheck this does NOT fall through to whatever else is
@@ -134,7 +134,7 @@ class ActionHandler {
         case 0:
             return (nil, JSONRPCError(code: -32602, message:
                 "ref '\(refId)' no longer matches anything — the view changed since it was found. " +
-                "Nothing was tapped. Re-find it with find_element/scroll_to_element.", data: nil))
+                "Nothing was tapped. Re-find it with elements / find_element.", data: nil))
         default:
             // XCTest couldn't answer at all. Not the same as "gone", and saying
             // "gone" is what misled the last post-mortem.
@@ -383,7 +383,7 @@ class ActionHandler {
     private static let webViewAdvice =
         " ⚠️ The foreground app is a BROWSER: web page content is NOT exposed to the " +
         "accessibility tree, so find_element/page_source can never see links, buttons or text in the page " +
-        "(page_source returns only browser chrome). Do NOT retry with scroll_to_element or match:'contains' — " +
+        "(page_source returns only browser chrome). Do NOT retry with page_down or match:'contains' — " +
         "they cannot help here. Next: call screenshot, read the target's position off the image, convert " +
         "pixel→point by dividing by the `scale` field in that same screenshot response, then tap{x,y}."
 
@@ -1091,7 +1091,7 @@ class ActionHandler {
         // sleeping a guessed delay. On by default — callers that most need it
         // are the ones that never pass options.
         let dispatchStart = nowMonotonic
-        let settleOn = Self.settleMethods.contains(method) && cmd.settle != false
+        let settleOn = Self.settleMethods.contains(method) && cmd.settle != false && !Self.quietOn()
         // Aimed by coordinates or at the focused field: it lands on whatever is
         // there now, which may not be what the caller last saw.
         let blind = Self.blindActionMethods.contains(method)
@@ -1131,6 +1131,9 @@ class ActionHandler {
             ? habitScreenSignature(bundleId: cmd.bundleId) : nil
 
         var result = dispatchInner(method: method, cmd: cmd)
+
+        // 读到页面 / 按 ref 动手 = 合规，账清零（R3 的护栏只针对盲拖）。
+        if result.1 == nil, Self.habitResetMethods.contains(method) { habitClearStrikes(method) }
 
         if let habitSignatureBefore = habitSignatureBefore {
             result = habitAnnotateMotion(method: method, cmd: cmd, before: habitSignatureBefore, result: result)
@@ -1794,6 +1797,8 @@ class ActionHandler {
             return getBrightness()
         case "set_idle_timer":
             return setIdleTimer(cmd)
+        case "set_autolock":
+            return setAutolock(cmd)
         case "pasteboard_get":
             return pasteboardGet()
         case "config.get", "config_get":
@@ -1846,11 +1851,11 @@ class ActionHandler {
         "find_and_tap", "find_element", "home", "installed_apps", "is_locked",
         "launch_app", "list_apps", "lock", "long_press", "open",
         "page", "page_down", "page_source", "page_up", "reset", "resolve_app",
-        "screenshot", "scroll_to", "search_app",
+        "screenshot", "search_app",
         "search_apps", "swipe", "tap",
         "screen_text", "ocr", "terminate_app", "type", "ui_tree", "unlock", "view_tree", "wait",
         "elements",
-        "set_brightness", "get_brightness", "set_idle_timer", "pasteboard_get",
+        "set_brightness", "get_brightness", "set_idle_timer", "set_autolock", "pasteboard_get",
         "type_text",
         "stream", "frames", "app_recent", "recent_apps",
         "config.get", "config_get", "config.set", "config_set",
@@ -2349,13 +2354,31 @@ class ActionHandler {
     /// tree drawn over it. XCTest's isHittable then is often just wrong (it
     /// can refuse a plain back button with nothing on top; WebDriverAgent
     /// ignores it for the same reason), so callers tap the center instead of refusing.
+    /// 元素中心点落在键盘覆盖区时返回说明；没被遮返回 nil。
+    ///
+    /// 为什么不看 isHittable：被键盘盖住的元素时常仍报 hittable，tap 会打到
+    /// 键盘的某个键上 —— 打出乱字符或毫无反应，比直接报错难查得多。
+    /// 4pt 容差：压在键盘上沿的元素（输入栏本身）仍算可点。
+    private func keyboardCoverAdvice(frame f: CGRect) -> String? {
+        let top = keyboardCoversFromY()
+        guard top > 0, f.width > 0, f.height > 0, f.midY > top + 4 else { return nil }
+        let at = "(\(clampedInt(f.midX)),\(clampedInt(f.midY)))"
+        return "the on-screen keyboard covers it: its centre \(at) is below the keyboard top "
+            + "\(clampedInt(top)) (screen height \(clampedInt(pointSize.height))), so a tap lands on a key, not the element. "
+            + "Two ways out: (1) put the keyboard away first (tap an empty area, or send a Return), then "
+            + "re-read elements / find_element and tap the ref — the layout springs back and the ref "
+            + "resolves to where the element is now; (2) read again with the keyboard up and use the ref "
+            + "listed then, if it still sits above the keyboard. If you are certain the point is right, "
+            + "pass force:true to tap anyway."
+    }
+
     private func notHittableAdvice(label: String, frame f: CGRect) -> String? {
         let s = pointSize
         let onScreen = f.width > 0 && f.height > 0 && f.midX >= 0 && f.midX <= s.width
             && f.midY >= 0 && f.midY <= s.height
         let at = "(\(clampedInt(f.midX)),\(clampedInt(f.midY)))"
         guard onScreen else {
-            return "it is off-screen at \(at). Scroll it into view (scroll_to_element), then retry."
+            return "it is off-screen at \(at). Bring it into view first (page_down = one screenful, or swipe; repeat until it shows), then read elements / find_element and tap the ref."
         }
         if systemAlertUp() {
             return "it is on screen at \(at) but a system alert covers the app. " + Self.systemAlertHint
@@ -2410,11 +2433,19 @@ class ActionHandler {
         return h.inView ? h : miss("not in view", full)
     }
 
-    private func resolveRefForAction(_ refId: String) -> (XCUIElement?, JSONRPCError?) {
+    private func resolveRefForAction(_ refId: String, force: Bool = false) -> (XCUIElement?, JSONRPCError?) {
         let (resolved, err) = resolveRef(refId)
         guard let el = resolved else { return (nil, err) }
+        let f = screenFrame(of: el, bundleId: refStore[refId]?.bundleId)
+        // 键盘遮挡先查，且不看 isHittable：被键盘盖住的元素常仍报 hittable，
+        // 靠它拦不住 —— 硬点会落到键盘的键上，打出乱字符或毫无反应，
+        // 比直接报错难查得多。所以这里用几何判定（中心点是否在键盘上沿以下）。
+        // force:true 可跳过这条（文案里已写明），留给确信托管点没问题的场合。
+        if !force, let why = keyboardCoverAdvice(frame: f) {
+            return (nil, JSONRPCError(code: -32602, message: "Element for ref '\(refId)' can't be tapped: " + why, data: nil))
+        }
         if !el.safeIsHittable,
-           let why = notHittableAdvice(label: el.label, frame: screenFrame(of: el, bundleId: refStore[refId]?.bundleId)) {
+           let why = notHittableAdvice(label: el.label, frame: f) {
             return (nil, JSONRPCError(code: -32602, message: "Element for ref '\(refId)' can't be tapped: " + why, data: nil))
         }
         return (el, nil)
@@ -2483,7 +2514,7 @@ class ActionHandler {
         // touch_space "xctest": XCTest's own element tap, the reference the
         // other modes are compared against. Slow — it waits for the app to idle.
         if TouchInjection.useNative(), let refId = cmd.ref {
-            let (el, err) = resolveRefForAction(refId)
+            let (el, err) = resolveRefForAction(refId, force: cmd.force == true)
             if let err = err { return (nil, err) }
             let label = el!.label
             if let bid = refStore[refId]?.bundleId, bid != "com.apple.springboard", let e = alertRaisedBeforeTouch() { return (nil, e) }
@@ -2498,7 +2529,7 @@ class ActionHandler {
         }
         // Prefer a stable element ref if provided (re-resolves the live element).
         if let refId = cmd.ref {
-            let (el, err) = resolveRefForAction(refId)
+            let (el, err) = resolveRefForAction(refId, force: cmd.force == true)
             if let err = err { return (nil, err) }
             // Resolve the element to its frame and tap by SYNTHESIZED event
             // (fastTap) instead of XCUIElement.tap(). XCUIElement.tap() does its own
@@ -2531,7 +2562,7 @@ class ActionHandler {
         }
 
         guard let x = cmd.x, let y = cmd.y else {
-            return (nil, JSONRPCError(code: -32602, message: "tap requires x and y (in points), or a 'ref' from find_element/scroll_to_element", data: nil))
+            return (nil, JSONRPCError(code: -32602, message: "tap requires x and y (in points), or a 'ref' from elements / find_element", data: nil))
         }
         if let err = validateCoordinate(x: x, y: y, context: "tap") { return (nil, err) }
         // bundle_id names the side meant: a point outside that app's window is refused.
@@ -2596,7 +2627,7 @@ class ActionHandler {
     private func doubleTap(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         // ref-first, like tap.
         if let refId = cmd.ref {
-            let (el, err) = resolveRefForAction(refId)
+            let (el, err) = resolveRefForAction(refId, force: cmd.force == true)
             if let err = err { return (nil, err) }
             // Synthesized rather than XCUIElement.doubleTap(), for the same
             // reason tap(ref:) synthesizes: the native gesture waits for
@@ -2645,7 +2676,7 @@ class ActionHandler {
         let duration = cmd.duration ?? 2.0
         // ref-first, like tap.
         if let refId = cmd.ref {
-            let (el, err) = resolveRefForAction(refId)
+            let (el, err) = resolveRefForAction(refId, force: cmd.force == true)
             if let err = err { return (nil, err) }
             let label = el!.label
             let refBid = refStore[refId]?.bundleId
@@ -2824,6 +2855,11 @@ class ActionHandler {
     private static let scrollStrikeLimit = 3
     /// 连续几次"树里有字还 OCR"之后拒绝 OCR（allow_ocr 可放行）。
     private static let ocrStrikeLimit = 3
+    /// 合规动作：读了页面、或按 ref 动了手。做完就清零，护栏只管"不看就拖"。
+    private static let habitResetMethods: Set<String> = [
+        "elements", "page_source", "page_diff", "page_signature", "find_element",
+        "find_and_tap", "tap", "type", "wait_change", "scroll_until_stable",
+    ]
     private static let elementsDefaultMax = 60
     private static let elementsHardMax = 60
     private static let elementsMaxDepth = 40
@@ -2834,9 +2870,24 @@ class ActionHandler {
     /// 连续"滑了但页面没动"的次数。
     private var scrollHabitStrikes = 0
 
+    /// 合规动作后把两本账都清零。
+    ///
+    /// 护栏防的是「不看就拖」，不该惩罚已经照做的人：老马实测照着 refused 的提示读了
+    /// elements、按 ref 动过手，滑动仍然被拒——那是账记错了，不是他错了。
+    private func habitClearStrikes(_ method: String) {
+        if scrollHabitStrikes != 0 {
+            iCTRLUITests.logBuffer.append("✅ [\(method)] cleared \(scrollHabitStrikes) no-effect strike(s)")
+            scrollHabitStrikes = 0
+        }
+        if ocrHabitStrikes != 0 {
+            iCTRLUITests.logBuffer.append("✅ [\(method)] cleared \(ocrHabitStrikes) OCR strike(s)")
+            ocrHabitStrikes = 0
+        }
+    }
+
     /// 滑动前后的轻量签名：静态文字的首/中/末条 + 条数。
     ///
-    /// 只回答一个问题——这一下到底动了没有——所以它比 page_signature 的整树读便宜得多：
+    /// 只回答一个问题——这一下到底动了没有——所以它比 page_signature 的整树读便宜得多。
     /// 一次 staticTexts 查询的零头，几十毫秒，而 page_signature 在大页面上要几百毫秒。
     private func habitScreenSignature(bundleId: String?) -> String? {
         let bid = bundleId ?? resolveForegroundBundleId()
@@ -2860,9 +2911,10 @@ class ActionHandler {
         guard scrollHabitStrikes >= Self.scrollStrikeLimit else { return nil }
         iCTRLUITests.logBuffer.append("🛑 \(method) refused: \(scrollHabitStrikes) motions changed nothing")
         return JSONRPCError(code: -32000, message:
-            "Not done: the previous \(scrollHabitStrikes) \(method) calls left the page identical, so another one would too. " +
-            "Read the page first — elements{\"interactive_only\":true} or page_source{\"visible_only\":true} — and act on a ref " +
-            "(rule R3). If the page really moved but its text did not, pass force:true.", data: nil)
+            "Not done. The previous \(scrollHabitStrikes) \(method) calls left the page identical, so another one would too. " +
+            "Fix: read the page (elements{\"interactive_only\":true} or page_source{\"visible_only\":true}) and act on a ref — " +
+            "that clears this counter automatically (rule R3). If the page really moved but its text did not, " +
+            "pass force:true to send the gesture anyway.", data: nil)
     }
 
     /// 动作之后：页面动没动，明说，并把"连续没动"记成账。
@@ -2930,6 +2982,12 @@ class ActionHandler {
         var items: [JSONValue] = []
         var truncated = false
         var visited = 0
+        var offscreenSkipped = 0
+        var keyboardCoveredSkipped = 0
+        var unlabeledSkipped = 0
+        // 键盘上沿只取一次：walk 里每个节点都问会拖慢整棵树。
+        // 只在 visible_only 时探，其它情况用不到这份数据。
+        let kbTop = visibleOnly ? keyboardCoversFromY() : 0
 
         func actionable(_ typeName: String) -> Bool {
             switch typeName {
@@ -2952,10 +3010,25 @@ class ActionHandler {
             let label = node.label
             let ident = node.identifier
             let shown = label.isEmpty ? ident : label
-            let onScreen = !frame.isEmpty && frame.intersects(screen)
+            // visible_only 的判据是「点得到」，不是「框擦到了屏幕」：中心在屏外的元素
+            // （例如屏高 874 上 y=885 的「通用」）点了必然被拒，把它列进来就是给死路。
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            let onScreen = !frame.isEmpty && screen.contains(center)
+            // 键盘覆盖区：中心点落在键盘上沿以下的元素，点了会打到键盘的键上，
+            // 和「屏外」一样列进来就是死路。但与屏外分开计数：修法不同
+            // （屏外要滚动，键盘要先收键盘）。4pt 容差留给压在键盘上沿的输入栏。
+            let coveredByKeyboard = kbTop > 0 && !frame.isEmpty && frame.midY > kbTop + 4
+            let isActionable = actionable(typeName)
+            if shown.isEmpty {
+                if isActionable, onScreen, !coveredByKeyboard, !frame.isEmpty { unlabeledSkipped += 1 }
+            } else if visibleOnly, !onScreen, isActionable {
+                offscreenSkipped += 1
+            } else if visibleOnly, coveredByKeyboard, isActionable {
+                keyboardCoveredSkipped += 1
+            }
             let wanted = !shown.isEmpty
-                && (!interactiveOnly || actionable(typeName))
-                && (!visibleOnly || onScreen)
+                && (!interactiveOnly || isActionable)
+                && (!visibleOnly || (onScreen && !coveredByKeyboard))
             if wanted {
                 let match: ElementRef.Match = label.isEmpty ? .identifier(ident) : .exactLabel(label)
                 let ref = makeRef(ElementRef(bundleId: bid, match: match, elementType: nil,
@@ -2975,7 +3048,34 @@ class ActionHandler {
             }
         }
 
+        /// 导航栏单独捞一遍：返回按钮就在这一条里，label 常是上一屏标题、有时只有
+        /// identifier，混在大表里容易被上限挤掉。这里最多 6 条，不占 items 的额度。
+        func navBarButtons(_ node: XCUIElementSnapshot, depth: Int) -> [JSONValue] {
+            if depth > Self.elementsMaxDepth { return [] }
+            if node.elementType == .navigationBar {
+                var out: [JSONValue] = []
+                for child in node.children {
+                    let f = child.frame
+                    let l = child.label.isEmpty ? child.identifier : child.label
+                    out.append(.object([
+                        "label": .string(l),
+                        "type": .string(Self.elementTypeName(child.elementType)),
+                        "frame": .array([.double(f.minX), .double(f.minY),
+                                         .double(f.width), .double(f.height)]),
+                    ]))
+                    if out.count >= 6 { break }
+                }
+                return out
+            }
+            for child in node.children {
+                let found = navBarButtons(child, depth: depth + 1)
+                if !found.isEmpty { return found }
+            }
+            return []
+        }
+
         walk(root, depth: 0)
+        let navButtons = navBarButtons(root, depth: 0)
 
         var result: [String: JSONValue] = [
             "bundle_id": .string(bid),
@@ -2986,11 +3086,40 @@ class ActionHandler {
             "screen": .object(["width": .double(screen.width), "height": .double(screen.height)]),
             "hint": .string("One ref per usable node, plus where it is. Tap with tap{\"ref\":\"el_12\"} — a ref "
                             + "re-resolves the live element, so it survives scrolling. Defaults: visible_only=true, "
-                            + "interactive_only=true, max=60; relax them when what you want is not a control."),
+                            + "interactive_only=true, max=60; relax them when what you want is not a control. "
+                            + "A node is listed only when its CENTRE is on screen: off-screen nodes are left out "
+                            + "(they cannot be tapped from here) — scroll them into view with page_down or swipe, "
+                            + "or scroll_until_stable, then list again. iOS nav-bar back buttons are usually "
+                            + "labelled with the PREVIOUS screen's title (on 显示与亮度 it is named 设置, not 返回) — "
+                            + "match that, or use find_element{\"match\":\"contains\"}. `nav_bar` lists the "
+                            + "navigation bar's own buttons, back included."),
         ]
+        if !navButtons.isEmpty {
+            result["nav_bar"] = .array(navButtons)
+        }
         if truncated {
             result["truncated_hint"] = .string("Only the first \(items.count) nodes are here (cap \(cap)). Narrow it with " +
                                                "interactive_only / visible_only, or read one app with bundle_id.")
+        }
+        if keyboardCoveredSkipped > 0 {
+            result["keyboard_covered_skipped"] = .int(keyboardCoveredSkipped)
+            result["keyboard_covered_hint"] = .string("\(keyboardCoveredSkipped) interactive node(s) are behind the on-screen keyboard and are not listed: "
+                                              + "a tap there lands on a key, not the element. Put the keyboard away "
+                                              + "(tap an empty area, or send a Return) and read again — or use a ref listed now, "
+                                              + "if it sits above the keyboard top \(clampedInt(kbTop)).")
+        }
+
+        if offscreenSkipped > 0 {
+            result["offscreen_skipped"] = .int(offscreenSkipped)
+            result["offscreen_hint"] = .string("\(offscreenSkipped) interactive node(s) sit off-screen and are not listed: "
+                                              + "they cannot be tapped from where you are. Scroll them into view "
+                                              + "(page_down / swipe / scroll_until_stable) and call elements again.")
+        }
+        if unlabeledSkipped > 0 {
+            result["unlabeled_skipped"] = .int(unlabeledSkipped)
+            result["unlabeled_hint"] = .string("\(unlabeledSkipped) interactive node(s) have neither label nor identifier "
+                                             + "(icon-only buttons), so a ref cannot address them. Use screenshot + tap{x,y}, "
+                                             + "or find_element on an attribute they do have.")
         }
         return (result, nil)
     }
@@ -3548,6 +3677,174 @@ class ActionHandler {
         ], nil)
     }
 
+    // MARK: - 系统设置页：自动锁定（B 方案，真常亮）
+    //
+    // set_idle_timer 只作用在本进程，而 Runner 全程不在前台，所以设备照旧锁屏——那是
+    // 假常亮。真常亮只有一条路：把系统的「自动锁定」改成「永不」。老马为此明确同意
+    // 破「不做设置页 UI 自动化」这条红线，因为这是唯一可靠的做法。
+    //
+    // 只走这四个控件：设置 → 显示与亮度 → 自动锁定 → 选中，然后回读确认。
+    // 不写任何偏好文件，不碰其它设置项。
+
+    /// 值 → 目标项在设置页里的可能文案（中英文都试）。
+    private static func autolockTargetLabels(_ raw: String) -> [String]? {
+        let v = raw.lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "_", with: "")
+        switch v {
+        case "never", "off", "none", "0", "永不", "关闭": return ["永不", "Never"]
+        case "30", "30s", "30sec", "30seconds", "30秒": return ["30 秒", "30秒", "30 Seconds", "30 seconds"]
+        case "60", "1", "1m", "1min", "1minute", "60s", "1分钟": return ["1 分钟", "1分钟", "1 Minute", "1 minute"]
+        case "120", "2", "2m", "2min", "2minutes", "2分钟": return ["2 分钟", "2分钟", "2 Minutes", "2 minutes"]
+        case "180", "3", "3m", "3min", "3分钟": return ["3 分钟", "3分钟", "3 Minutes", "3 minutes"]
+        case "240", "4", "4m", "4min", "4分钟": return ["4 分钟", "4分钟", "4 Minutes", "4 minutes"]
+        case "300", "5", "5m", "5min", "5分钟": return ["5 分钟", "5分钟", "5 Minutes", "5 minutes"]
+        default: return nil
+        }
+    }
+
+    /// 在设置 App 里找一个元素：先精确 label，再包含匹配，试到超时或总预算用尽。
+    private static func autolockFind(_ app: XCUIApplication, labels: [String],
+                                     timeout: TimeInterval, deadline: Double) -> XCUIElement? {
+        let stop = min(Date().timeIntervalSince1970 + timeout, deadline)
+        repeat {
+            for label in labels {
+                let exact = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label))
+                if exact.count > 0 { return exact.element(boundBy: 0) }
+                let loose = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@", label))
+                if loose.count > 0 { return loose.element(boundBy: 0) }
+            }
+            usleep(150_000)
+        } while Date().timeIntervalSince1970 < stop
+        return nil
+    }
+
+    /// 一行设置项的当前值：设置页把「2 分钟」放在 cell 的 value 里。
+    private static func autolockRowValue(_ el: XCUIElement?) -> String? {
+        guard let el = el else { return nil }
+        if let v = el.value as? String, !v.isEmpty { return v }
+        return nil
+    }
+
+    /// 失败时把屏幕上看得见的文字带回去：下次改匹配文案就不用靠猜。
+    private static func autolockScreenLabels(_ app: XCUIApplication, limit: Int = 16) -> [String] {
+        var out: [String] = []
+        for el in app.descendants(matching: .any).allElementsBoundByIndex {
+            let l = el.label
+            if l.isEmpty || out.contains(l) { continue }
+            out.append(l)
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    private func setAutolock(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let started = nowMonotonic
+        // RPC 预算给到 30s（见 rpcBudget），这里用 26s，留出回程与收尾的余地。
+        let deadline = Date().timeIntervalSince1970 + 26
+
+        guard let raw = cmd.autolockValue, !raw.isEmpty else {
+            return (nil, JSONRPCError(code: -32602, message:
+                "set_autolock needs value=never|30s|1min|2min|3min|4min|5min (永不 / 30 秒 / 1 分钟 …", nil))
+        }
+        guard let wanted = Self.autolockTargetLabels(raw) else {
+            return (nil, JSONRPCError(code: -32602, message:
+                "Unsupported value '\(raw)'. Use never, 30s, 1min, 2min, 3min, 4min, 5min.", data: nil))
+        }
+
+        let origin = resolveForegroundBundleId()
+        let restore = cmd.restoreApp ?? true
+        var steps: [JSONValue] = []
+        var stage = "activate Settings"
+
+        func fail(_ why: String, app: XCUIApplication?) -> ([String: JSONValue]?, JSONRPCError?) {
+            var shown: [String] = []
+            if let app = app { shown = Self.autolockScreenLabels(app) }
+            if restore, let o = origin, !o.isEmpty, o != "com.apple.Preferences" {
+                XCUIApplication(bundleIdentifier: o).activate()
+            }
+            let ms = Int(((nowMonotonic - started) * 1000).rounded())
+            iCTRLUITests.logBuffer.append("🛑 set_autolock failed at \(stage): \(why)")
+            return (nil, JSONRPCError(code: -32000, message:
+                "Auto-Lock was NOT changed. Stuck at: \(stage) — \(why). " +
+                "Looked for: \(wanted.joined(separator: " / ")). " +
+                "On screen: \(shown.joined(separator: " | ")). " +
+                "Nothing else in Settings was touched (\(ms)ms). " +
+                "Send those on-screen labels back so the matcher can be extended.",
+                data: nil))
+        }
+
+        let prefs = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        prefs.activate()
+        usleep(500_000)
+        let wait = max(1, min(6, deadline - Date().timeIntervalSince1970))
+        guard prefs.waitForExistence(timeout: wait) else {
+            return fail("the Settings app did not come up", app: nil)
+        }
+        steps.append(.string("opened Settings"))
+
+        stage = "open 显示与亮度"
+        guard let brightnessRow = Self.autolockFind(prefs, labels: ["显示与亮度", "Display & Brightness"],
+                                                   timeout: 6, deadline: deadline) else {
+            return fail("no 显示与亮度 row on the Settings home screen", app: prefs)
+        }
+        brightnessRow.tap()
+        usleep(700_000)
+        steps.append(.string("tapped 显示与亮度"))
+
+        stage = "find 自动锁定"
+        guard let autoRow = Self.autolockFind(prefs, labels: ["自动锁定", "Auto-Lock", "Auto Lock"],
+                                              timeout: 6, deadline: deadline) else {
+            return fail("no 自动锁定 row on the display page", app: prefs)
+        }
+        let before = Self.autolockRowValue(autoRow)
+        autoRow.tap()
+        usleep(700_000)
+        steps.append(.string("tapped 自动锁定 (was \(before ?? "?"))"))
+
+        stage = "pick \(raw)"
+        guard let option = Self.autolockFind(prefs, labels: wanted, timeout: 6, deadline: deadline) else {
+            return fail("the options page has no '\(wanted.first ?? raw)' entry", app: prefs)
+        }
+        option.tap()
+        usleep(800_000)
+        steps.append(.string("picked \(wanted.first ?? raw)"))
+
+        stage = "read back"
+        let afterRow = Self.autolockFind(prefs, labels: ["自动锁定", "Auto-Lock", "Auto Lock"],
+                                         timeout: 4, deadline: deadline)
+        let after = Self.autolockRowValue(afterRow)
+        let verified: Bool = {
+            guard let v = after else { return false }
+            return wanted.contains { v.localizedCaseInsensitiveContains($0) || $0.localizedCaseInsensitiveContains(v) }
+        }()
+
+        if restore, let o = origin, !o.isEmpty, o != "com.apple.Preferences" {
+            XCUIApplication(bundleIdentifier: o).activate()
+            steps.append(.string("back to \(o)"))
+        }
+
+        let ms = Int(((nowMonotonic - started) * 1000).rounded())
+        var out: [String: JSONValue] = [
+            "requested": .string(raw),
+            "target_labels": .array(wanted.map { .string($0) }),
+            "before": before.map { .string($0) } ?? .null,
+            "after": after.map { .string($0) } ?? .null,
+            "applied": .bool(verified),
+            "steps": .array(steps),
+            "elapsed_ms": .int(ms),
+        ]
+        if !verified {
+            out["note"] = .string("Tapped the option but could not confirm the new value on the row. "
+                                  + "Open 设置 → 显示与亮度 → 自动锁定 and check by hand; if it still shows "
+                                  + "the old value the tap did not land on the right row.")
+            iCTRLUITests.logBuffer.append("⚠️ set_autolock unverified (before \(before ?? "?") after \(after ?? "?"))")
+        } else {
+            iCTRLUITests.logBuffer.append("✅ set_autolock \(before ?? "?") → \(after ?? "?") in \(ms)ms")
+        }
+        return (out, nil)
+    }
+
     /// Read the general pasteboard. Returns the string, or an empty one with
     /// has_strings=false when there is no plain text on the board.
     private func pasteboardGet() -> ([String: JSONValue]?, JSONRPCError?) {
@@ -3591,6 +3888,8 @@ class ActionHandler {
         "home_confirm_retry": ConfigSpec(kind: "int", min: 0, max: 5, fallback: .int(1)),
         "home_confirm_delay_ms": ConfigSpec(kind: "int", min: 50, max: 2000, fallback: .int(250)),
         "ocr_fallback": ConfigSpec(kind: "bool", min: nil, max: nil, fallback: .bool(true)),
+        "quiet": ConfigSpec(kind: "bool", min: nil, max: nil, fallback: .bool(false)),
+        "idle_exit_s": ConfigSpec(kind: "int", min: 0, max: 3600, fallback: .int(120)),
         // Strings: the ASCII passphrase GET /quick accepts for its one
         // side-effecting action, and a free-form label naming this install
         // (LC vs a plain sideload) so logs and /whoami say which one answered.
@@ -3634,6 +3933,13 @@ class ActionHandler {
     private static func cfgDouble(_ key: String) -> Double? { configValue(key)?.doubleValue }
     private static func cfgBool(_ key: String) -> Bool? { configValue(key)?.boolValue }
     private static func cfgInt(_ key: String) -> Int? { configValue(key)?.intValue }
+
+    /// quiet 模式：只跳过「动作后的 settle 判定与判定用截帧」，不改动任何动作本身。
+    private static func quietOn() -> Bool { cfgBool("quiet") == true }
+
+    /// 空闲自动退出：这么久没有请求就停掉 Runner（0 = 不退出）。
+    /// Runner 不在跑，「Automation Running」横条平时就不会挂在那儿。
+    static func idleExitSeconds() -> Int { cfgInt("idle_exit_s") ?? 0 }
 
     private static func badRequest(_ msg: String) -> JSONRPCError {
         JSONRPCError(code: -32602, message: msg, data: nil)
@@ -4878,7 +5184,7 @@ class ActionHandler {
     }
 
     /// The result of one bounded walk: ranked candidates plus the screen facts
-    /// scroll_to_element steers by.
+    /// the legacy scroll search steers by.
     struct LocateScan {
         let candidates: [LocateHit]
         let contentTop: Double
@@ -6273,6 +6579,27 @@ class ActionHandler {
         return false
     }
 
+
+    /// 键盘上沿的屏幕 y 坐标；没有键盘或读不到时返回 0。
+    ///
+    /// covers_from_y 已含中文候选栏修正（见 keyboardState）：键位可能比
+    /// Keyboard 节点自报的上沿高出约 45pt，那段空隙点下去会落在候选栏上。
+    ///
+    /// 0 表示「没键盘 / 不知道」，不表示「有键盘但什么都没盖住」。
+    private func keyboardCoversFromY() -> Double {
+        guard case .object(let k) = keyboardState(probeJustLaunched: true),
+              case .bool(true)? = k["visible"] else { return 0 }
+        let top: Double
+        switch k["covers_from_y"] {
+        case .double(let d)?: top = d
+        case .int(let i)?: top = Double(i)
+        default: return 0
+        }
+        // 上沿贴着屏幕最上或最下都不作数：那是读坏了，宁可不拦。
+        guard top > 8, top < Double(pointSize.height) else { return 0 }
+        return top
+    }
+
     /// The keyboard's top from one capped, shallow request (see keyboardState).
     private func shallowKeyboardTop(_ bid: String) -> Double? {
         // Five levels: a third-party keyboard's host ("inputView") sits at
@@ -7479,13 +7806,16 @@ class ActionHandler {
 
     /// The original swipe-and-look search, kept for when no bounded snapshot
     /// is available.
+    ///
+    /// 注意：它目前没有对应的 method 名（/schema 里没有 scroll_to，dispatch 也不接），
+    /// 所以不要在任何面向 AI 的文案里提它——提一个调不到的名字就是死路。
     private func legacyScrollToElement(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         guard let query = cmd.elementId, !query.isEmpty else {
             return (nil, JSONRPCError(
                 code: -32602,
-                message: "scroll_to_element requires 'element_id' (the label, value, or accessibility id to scroll to). " +
-                    "Next: call page_source to read the available labels, then retry as " +
-                    "scroll_to_element{element_id:\"<label>\", match:\"contains\"}. " +
+                message: "Needs 'element_id' (the label, value, or accessibility id to scroll to). " +
+                    "Next: call elements (or page_source) to read the available labels, then retry " +
+                    "find_and_tap{element_id:\"<label>\"} — it scrolls then taps in one call. " +
                     "Full parameter list: GET /schema.",
                 data: nil))
         }
@@ -8310,7 +8640,35 @@ class ActionHandler {
         request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
         if let q = cmd.elementId, !q.isEmpty { request.customWords = [q] }
 
-        let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+        // 区域 OCR：给了 region（屏幕点，"x,y,w,h"）就只认这一块。裁剪后的图交给
+        // Vision，识别出的框按 region 原点平移回去 —— 调用方拿到的始终是整屏坐标。
+        let regionRect: CGRect? = {
+            guard let raw = cmd.region else { return nil }
+            let nums = raw.split(whereSeparator: { $0 == "," || $0 == " " || $0 == ";" }).compactMap { Double($0) }
+            guard nums.count == 4, nums[2] >= 8, nums[3] >= 8 else { return nil }
+            let asked = CGRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
+            let clipped = asked.intersection(frame)
+            return (clipped.isNull || clipped.width < 8 || clipped.height < 8) ? nil : clipped
+        }()
+        var ocrImage = cg
+        var ocrOffX = frame.minX
+        var ocrOffY = frame.minY
+        var ocrMapW = frame.width
+        var ocrMapH = frame.height
+        if let rg = regionRect, frame.width > 0, frame.height > 0, cg.width > 0, cg.height > 0 {
+            let sx = CGFloat(cg.width) / frame.width
+            let sy = CGFloat(cg.height) / frame.height
+            let px = CGRect(x: (rg.minX - frame.minX) * sx, y: (rg.minY - frame.minY) * sy,
+                            width: rg.width * sx, height: rg.height * sy).integral
+            if let cut = cg.cropping(to: px) {
+                ocrImage = cut
+                ocrOffX = rg.minX
+                ocrOffY = rg.minY
+                ocrMapW = rg.width
+                ocrMapH = rg.height
+            }
+        }
+        let handler = VNImageRequestHandler(cgImage: ocrImage, orientation: .up, options: [:])
         do {
             try handler.perform([request])
         } catch {
@@ -8330,10 +8688,10 @@ class ActionHandler {
             // are top-left. Flipping y is what makes these coordinates tappable —
             // get it wrong and every tap lands mirrored about the middle.
             let b = obs.boundingBox
-            let x = b.minX * frame.width
-            let w = b.width * frame.width
-            let h = b.height * frame.height
-            let y = (1 - b.maxY) * frame.height
+            let x = ocrOffX + b.minX * ocrMapW
+            let w = b.width * ocrMapW
+            let h = b.height * ocrMapH
+            let y = ocrOffY + (1 - b.maxY) * ocrMapH
             if let q = cmd.elementId, !q.isEmpty,
                !top.string.localizedCaseInsensitiveContains(q) { continue }
             let center = CGPoint(x: x + w / 2, y: y + h / 2)
@@ -8446,6 +8804,16 @@ class ActionHandler {
         flagBlockers(items.compactMap(Self.ocrScreenText), bid: resolveForegroundBundleId(), overlayShown: false, into: &result)
         let blockMs = (nowMonotonic - tBlock) * 1000
         if blockMs > 300 { iCTRLUITests.logBuffer.append(String(format: "🐢 screen_text blockers=%.0fms", blockMs)) }
+        if let rg = regionRect {
+            // 说清楚这一屏只读了一部分，以及坐标没跑偏。
+            result["ocr_region"] = .object([
+                "x": .double(Double((rg.minX).rounded())),
+                "y": .double(Double((rg.minY).rounded())),
+                "width": .double(Double((rg.width).rounded())),
+                "height": .double(Double((rg.height).rounded())),
+                "note": .string("Only this part of the screen was read. Every coordinate above is still full-screen."),
+            ])
+        }
         if let c = coverage {
             // Text missing from the tree overrides labelled-area coverage.
             if let share = textShare, share < 0.4 {
@@ -8598,9 +8966,9 @@ class ActionHandler {
             if !best.inView {
                 result["hint"] = .string(
                     "This match is \(best.visibility == "partial" ? "only partly on screen" : "OFF screen") " +
-                    "(center \(Int(best.frame.midX)),\(Int(best.frame.midY))) and no in-view element matched. " +
-                    "Bring it into view with scroll_to_element{element_id:\"\(elementId)\"" +
-                    (matchMode == "contains" ? ", match:\"contains\"" : "") + "} before tapping.")
+                    "(center \(Int(best.frame.midX)),\(Int(best.frame.midY))) and no in-view element matched it. " +
+                    "Bring it into view first — page_down (one screenful) or swipe, repeated until it shows — " +
+                    "then read elements / find_element and tap the ref. If it never shows, check you are on the right screen.")
             } else if !others.isEmpty {
                 result["hint"] = .string(
                     "\(scan.candidates.count) elements matched; this is the best in-view one. " +

@@ -55,7 +55,7 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "max_elements", type: "number", required: false, description: "Max nodes to RETURN (default 2000, hard cap 4000). If hit, response is truncated:true. NOTE this does not make the call faster: it trims after the tree is already fetched (measured: 20 vs 2000 both cost the same fetch time). To cut the TIME use max_depth or max_children, the only two limits the accessibility server applies while walking."),
                 RPCParamDef(name: "max_children", type: "number", required: false, description: "Max children per node the accessibility server will walk (default 1000, cap 5000). One of only two knobs that bound the FETCH itself — the expensive phase (on a chat list, fetch is ~99% of the call). Lower it on wide recycling lists where thousands of offscreen rows hang off one container."),
                 RPCParamDef(name: "enhanced", type: "boolean", required: false, description: "true = richest read, only when asked for everything: the whole tree (no visible-cells shortcut, max_children 5000) plus, as ocr_only, on-screen text the tree lacks (text drawn in images) read by OCR and de-duplicated against the tree. Seconds slower on long lists."),
-                RPCParamDef(name: "visible_only", type: "boolean", required: false, description: "Return ONLY nodes intersecting the screen, plus their ancestor path. Use on long/infinitely-scrolling lists (chat lists, feeds, timelines): such a list keeps far more rows in the tree than are on screen — measured 91% offscreen on a WeChat chat list — and those offscreen rows exhaust max_elements before the visible ones are reached, so the response truncates while still missing what you can see. This returns the CURRENT VIEWPORT only: to see more, scroll (page{direction:'down'}) and read again, or use scroll_to_element to jump to a known item. Omit it when you need to reason about content just offscreen — scroll_to_element needs the full tree. Cuts payload and node count sharply; cuts TIME only modestly, since a container's frame doesn't bound its children in a recycling list so every node is still visited."),
+                RPCParamDef(name: "visible_only", type: "boolean", required: false, description: "Return ONLY nodes intersecting the screen, plus their ancestor path. Use on long/infinitely-scrolling lists (chat lists, feeds, timelines): such a list keeps far more rows in the tree than are on screen — measured 91% offscreen on a WeChat chat list — and those offscreen rows exhaust max_elements before the visible ones are reached, so the response truncates while still missing what you can see. This returns the CURRENT VIEWPORT only: to see more, scroll (page{direction:'down'}) and read again, or page_down / swipe to reach a known item. Omit it when you need to reason about content just offscreen — that needs the full tree. Cuts payload and node count sharply; cuts TIME only modestly, since a container's frame doesn't bound its children in a recycling list so every node is still visited."),
             ],
             returns: "{source: the tree as text, truncated, total_returned, max_children_used, timing:{fetch_ms,render_ms}, coordinate_space:'points', channel:{ax_coverage, recommended:'tree'|'ocr', why} for THIS screen, hint}. Includes visible overlay windows automatically. AUTOMATIC OCR FALLBACK: when the accessibility tree returns NO on-screen content (common on chat lists and feeds), the response also carries ocr_items[] — same keys as find_element, each tagged source:'ocr', tap via tap{x:center_x,y:center_y} — plus ocr_count, ocr_timing and ocr_reason explaining why. viewport_warning / sparse_hint flag a tree that is present but suspect."
         ),
@@ -76,8 +76,9 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "element_id", type: "string", required: false, description: "Only return results containing this substring (case-insensitive). Omit for every text box on screen."),
                 RPCParamDef(name: "match", type: "string", required: false, description: "'fast' uses Vision's fast recognition level (lower accuracy, quicker); default is accurate."),
                 RPCParamDef(name: "scale", type: "number", required: false, description: "Minimum confidence 0..1 (default 0.3). Raise to drop shaky reads."),
+                RPCParamDef(name: "region", type: "string", required: false, description: "Restrict OCR to one rectangle: \"x,y,w,h\" in SCREEN POINTS. The image is cropped before Vision sees it, so one row, one card or one half of a long screen reads faster and comes back with fewer shaky lines. Returned coordinates stay FULL-SCREEN — they are offset back — so tap{x,y} still lands. A rect under 8x8, or one that misses the screen, is ignored and the whole screen is read as before."),
             ],
-            returns: "{count, items:[{label, confidence, x, y, width, height, center_x, center_y, element_type:'OCRText', is_text_input, exists}] (the target app's text only), overlay_text?:[text the system drew over the app — status bar, banners], channel:{ax_coverage, recommended:'tree'|'ocr', why} for THIS screen, coordinate_space:'points', timing:{screenshot_ms, ocr_ms}, hint}. OCR is the fallback: when channel.recommended is 'tree', page_source/find_element give refs and exact labels"
+            returns: "{count, items:[{label, confidence, x, y, width, height, center_x, center_y, element_type:'OCRText', is_text_input, exists}] (the target app's text only), overlay_text?:[text the system drew over the app — status bar, banners], channel:{ax_coverage, recommended:'tree'|'ocr', why} for THIS screen, coordinate_space:'points', ocr_region?:{x, y, width, height, note} when a region was honoured, timing:{screenshot_ms, ocr_ms}, hint}. OCR is the fallback: when channel.recommended is 'tree', page_source/find_element give refs and exact labels"
         ),
         RPCMethodDef(
             name: "logs",
@@ -108,11 +109,11 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "tap",
-            description: "Tap either by a stable 'ref' (from find_element/scroll_to_element — RECOMMENDED, re-resolves the live element and won't drift) OR by x,y coordinates in POINTS. If reading from a screenshot, convert: point = pixel / scale. Out-of-range coords return the valid range. Bottom tab bars sit just above the home-indicator safe area.",
+            description: "Tap either by a stable 'ref' (from elements / find_element — RECOMMENDED, re-resolves the live element and won't drift) OR by x,y coordinates in POINTS. If reading from a screenshot, convert: point = pixel / scale. Out-of-range coords return the valid range. Bottom tab bars sit just above the home-indicator safe area.",
             params: [
                 RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
                 RPCParamDef(name: "settle_timeout", type: "number", required: false, description: "Max seconds to wait for the screen to settle (default 2, max 3)."),
-                RPCParamDef(name: "ref", type: "string", required: false, description: "Element ref from find_element/scroll_to_element (preferred over x,y)"),
+                RPCParamDef(name: "ref", type: "string", required: false, description: "Element ref from elements / find_element (preferred over x,y)"),
                 RPCParamDef(name: "x", type: "number", required: false, description: "X in points (0..point_width) — required if no ref"),
                 RPCParamDef(name: "y", type: "number", required: false, description: "Y in points (0..point_height) — required if no ref"),
                 RPCParamDef(name: "fast", type: "boolean", required: false, description: "Use fast mode (bypasses quiescence waiting)"),
@@ -122,7 +123,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "double_tap",
-            description: "Double tap by a 'ref' (from find_element/scroll_to_element — preferred) OR by x,y in POINTS.",
+            description: "Double tap by a 'ref' (from elements / find_element — preferred) OR by x,y in POINTS.",
             params: [
                 RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
                 RPCParamDef(name: "settle_timeout", type: "number", required: false, description: "Max seconds to wait for the screen to settle (default 2, max 3)."),
@@ -134,7 +135,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "long_press",
-            description: "Long press by a 'ref' (from find_element/scroll_to_element — preferred) OR by x,y in POINTS.",
+            description: "Long press by a 'ref' (from elements / find_element — preferred) OR by x,y in POINTS.",
             params: [
                 RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
                 RPCParamDef(name: "settle_timeout", type: "number", required: false, description: "Max seconds to wait for the screen to settle (default 2, max 3)."),
@@ -147,7 +148,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "swipe",
-            description: "Low-level swipe gesture. Do NOT use swipe to read through results/feeds — its default 100pt travel barely moves the page so you under-scroll and waste calls; use 'page' (one full screen, precise Page Down/Up, no overshoot) for reading, and 'scroll_to_element' to reach a known element. Reserve swipe for custom gestures (partial drags, horizontal carousels, pull-to-refresh). x,y OPTIONAL (default screen center). 'distance' = finger travel in points (default 100). 'velocity': 'fast'/'flick' adds iOS momentum (scrolls far, easy to overshoot), 'normal' (default), 'slow'/'precise' = exact drag.",
+            description: "Low-level swipe gesture. Do NOT use swipe to read through results/feeds — its default 100pt travel barely moves the page so you under-scroll and waste calls; use 'page' (one full screen, precise Page Down/Up, no overshoot) for reading, and 'page_down' + 'elements' to reach a known element. Reserve swipe for custom gestures (partial drags, horizontal carousels, pull-to-refresh). x,y OPTIONAL (default screen center). 'distance' = finger travel in points (default 100). 'velocity': 'fast'/'flick' adds iOS momentum (scrolls far, easy to overshoot), 'normal' (default), 'slow'/'precise' = exact drag.",
             params: [
                 RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
                 RPCParamDef(name: "settle_timeout", type: "number", required: false, description: "Max seconds to wait for the screen to settle (default 2, max 3)."),
@@ -162,7 +163,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "page",
-            description: "Scroll by one screenful — like Page Down / Page Up on a keyboard. This is the RECOMMENDED way to read through a long page: it's PRECISE (no momentum/overshoot), so you won't skip content the way swipe with velocity:'fast' does. Use {\"direction\":\"down\"} (default, reveal content below) or {\"direction\":\"up\"}; the aliases page_down / page_up force the direction. After paging, re-read with page_source or screenshot. To jump straight to a known element, prefer scroll_to_element.",
+            description: "Scroll by one screenful — like Page Down / Page Up on a keyboard. This is the RECOMMENDED way to read through a long page: it's PRECISE (no momentum/overshoot), so you won't skip content the way swipe with velocity:'fast' does. Use {\"direction\":\"down\"} (default, reveal content below) or {\"direction\":\"up\"}; the aliases page_down / page_up force the direction. After paging, re-read with page_source or screenshot. To jump straight to a known element, use find_and_tap (it scrolls then taps).",
             params: [
                 RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
                 RPCParamDef(name: "settle_timeout", type: "number", required: false, description: "Max seconds to wait for the screen to settle (default 2, max 3)."),
@@ -262,7 +263,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "find_element",
-            description: "Find an on-screen element by its accessibility LABEL (exact by default) or identifier, and get a stable 'ref' + frame back. Matching order: exact label → accessibility id → (if match:'contains') substring, and an element IN VIEW always beats an off-screen one (a month view holds '25' in three months — you get the visible one). The result carries visibility ('in_view'|'partial'|'offscreen') and, when several elements matched, alternatives[] and match_count. Use match:'contains' for loose matching, element_type to disambiguate. If the element needs scrolling to appear, use scroll_to_element instead. The returned ref is the reliable way to then tap/double_tap/long_press it.",
+            description: "Find an on-screen element by its accessibility LABEL (exact by default) or identifier, and get a stable 'ref' + frame back. Matching order: exact label → accessibility id → (if match:'contains') substring, and an element IN VIEW always beats an off-screen one (a month view holds '25' in three months — you get the visible one). The result carries visibility ('in_view'|'partial'|'offscreen') and, when several elements matched, alternatives[] and match_count. Use match:'contains' for loose matching, element_type to disambiguate. If the element needs scrolling to appear, page_down / swipe until it shows and call find_element again. The returned ref is the reliable way to then tap/double_tap/long_press it.",
             params: [
                 RPCParamDef(name: "element_id", type: "string", required: true, description: "Accessibility label (from page_source) or identifier"),
                 RPCParamDef(name: "match", type: "string", required: false, description: "'exact' (default) or 'contains' (substring)"),
@@ -332,6 +333,15 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "disabled", type: "boolean", required: true, description: "true = keep this process's display awake"),
             ],
             returns: "{is_idle_timer_disabled, requested, process, foreground_effective, note}"
+        ),
+        RPCMethodDef(
+            name: "set_autolock",
+            description: "Set the system Auto-Lock (设置 → 显示与亮度 → 自动锁定) by driving the Settings app, so the device genuinely stops locking — unlike set_idle_timer this one still holds when the runner is backgrounded. Only that single switch is touched. Takes roughly 4-8s. `applied` is true only when the row was read back and matches the request; an unconfirmable tap comes back as applied=false plus a note instead of a fake success.",
+            params: [
+                RPCParamDef(name: "value", type: "string", required: true, description: "never | 30s | 1min | 2min | 3min | 4min | 5min（永不 / 30 秒 / 1 分钟 … 也认）"),
+                RPCParamDef(name: "restore_app", type: "boolean", required: false, description: "default true: bring the previously frontmost app back after the change"),
+            ],
+            returns: "{requested, target_labels, before, after, applied, steps, elapsed_ms, note?}"
         ),
         RPCMethodDef(
             name: "pasteboard_get",
@@ -412,13 +422,13 @@ struct RPCMethodRegistry {
             name: "config.get",
             description: "Read the runner's persisted config. Alias: config_get. Keys live under the UserDefaults prefix zhangduo.cfg. and survive relaunch, DDI remount and host-app restarts. Anything not explicitly set comes back as its built-in fallback.",
             params: [],
-            returns: "{brightness_min, brightness_guard, read_settle_ms, action_timeout_ms, home_confirm_retry, home_confirm_delay_ms, ocr_fallback, explicitly_set, note}"
+            returns: "{brightness_min, brightness_guard, read_settle_ms, action_timeout_ms, home_confirm_retry, home_confirm_delay_ms, ocr_fallback, quiet, idle_exit_s, explicitly_set, note}"
         ),
         RPCMethodDef(
             name: "config.set",
             description: "Write one or more config keys. Alias: config_set. Accepts {key, value}, a flat map of keys to values, or {reset: true} to put everything back to fallbacks. Type and range are validated per key, and a rejected key is reported with a reason instead of being stored silently.",
             params: [
-                RPCParamDef(name: "key", type: "string", required: false, description: "Config key. One of: brightness_min (double 0...1, fallback 0), brightness_guard (boolean, fallback false), read_settle_ms (int 0...5000, fallback 0), action_timeout_ms (int 200...30000, fallback 3000), home_confirm_retry (int 0...5, fallback 1), home_confirm_delay_ms (int 50...2000, fallback 250), ocr_fallback (boolean, fallback true)"),
+                RPCParamDef(name: "key", type: "string", required: false, description: "Config key. One of: brightness_min (double 0...1, fallback 0), brightness_guard (boolean, fallback false), read_settle_ms (int 0...5000, fallback 0), action_timeout_ms (int 200...30000, fallback 3000), home_confirm_retry (int 0...5, fallback 1), home_confirm_delay_ms (int 50...2000, fallback 250), ocr_fallback (boolean, fallback true), quiet (boolean, fallback false: skip the post-action settle check and the frames it takes; actions themselves behave the same), idle_exit_s (int 0...3600, fallback 120: seconds of silence after which the runner stops itself so the system automation banner is not left hanging; 0 disables it; it will NOT bring itself back — the next session has to start it again)"),
                 RPCParamDef(name: "value", type: "any", required: false, description: "New value for key; the type must match the key"),
                 RPCParamDef(name: "reset", type: "boolean", required: false, description: "true clears every stored key back to its fallback"),
             ],
@@ -743,7 +753,7 @@ struct RPCMethodRegistry {
                     "Two ways to move a scroll view: swipe/scroll (a gesture — fast, has momentum, can overshoot) and " +
                     "page (a precise one-screen step, ~85% of the screen, NO momentum — best for reading long content " +
                     "predictably). page{direction:'down', pages:N} advances N screens. Prefer page when reading a feed/" +
-                    "detail page screen-by-screen; use scroll_to_element when you're hunting a specific labeled element.",
+                    "detail page screen-by-screen; use find_and_tap when you're hunting a specific labeled element.",
                 "stopping_the_service":
                     "config{stop_server:true} shuts the service down (it replies first, then stops listening ~1s later). " +
                     "Tokens persist, so after the runner is relaunched you can reconnect WITHOUT re-authorizing. Only do " +
@@ -758,7 +768,7 @@ struct RPCMethodRegistry {
                     "Pick the locate method by situation — each returns a stable 'ref' you then act on:",
                     "0. You already know the label of an on-screen control (search bar, a named button) → skip page_source, go STRAIGHT to find_element{element_id:<label>} → tap{ref}. Don't read the tree just to compute coordinates.",
                     "1. Element has a clear text/label AND is on screen → find_element{element_id:<label>} → tap{ref}. Fastest, precise.",
-                    "2. Element is off-screen (need to scroll to it) → scroll_to_element{element_id:<label>} — it scrolls then returns the ref in one call. Don't hand-roll swipe loops.",
+                    "2. Element is off-screen (need to scroll to it) → page_down / swipe until it shows, then elements or find_element gives the ref — or find_and_tap{element_id:<label>} scrolls and taps in one call. Don't hand-roll swipe loops.",
                     "3. App exposes accessibility identifiers (look for 'identifier:' in page_source, e.g. big apps use them for their own UI tests) → use that id as element_id — the most stable key.",
                     "4. The on-screen text ≠ accessibility label (common!), or label is truncated → read the EXACT label from page_source first, or use match:'contains'.",
                     "5. Pure icon / image / canvas with no useful label (games, webviews, custom-drawn UI) → screenshot, find it visually, tap by COORDINATE (pixel/scale). This is the fallback, not the default.",
@@ -773,7 +783,7 @@ struct RPCMethodRegistry {
                     "1) call device_info once to learn point_width/point_height/scale. " +
                     "2) open the app you need: resolve_app{text:<name>} → launch_app{bundle_id} (or open_url for a deep link). " +
                     "3) call page_source to read the current layout (types, labels, ids, frames in points). " +
-                    "4) locate the target: find_element (on screen) or scroll_to_element (needs scrolling) → get a ref. " +
+                    "4) locate the target: find_element (on screen), or scroll until it shows then elements/find_element (off screen) → get a ref. " +
                     "5) act by ref: tap/double_tap/long_press{ref}, or drag{from_ref,to_ref}; page{direction} to read long content. " +
                     "6) only fall back to screenshot + coordinate tap when the element has no usable label. " +
                     "7) re-check with page_source (or screenshot) to verify the result.",

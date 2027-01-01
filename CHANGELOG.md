@@ -1,5 +1,46 @@
 # 更新记录
 
+## 1.0.41（42）
+
+**这一版的主题：把「动作打滑、点到键盘上、横条一直挂着」这三件烦人事分别收口，另外让读页面能只读一块。**
+
+### 新：quiet 模式（少截图、不判定）
+每个动作后本来都要跑一次 `settle` 判定（`ScreenSettle` 每 250ms 采一帧、36×78 网格比对，一次动作 3~5 帧）。新增配置键 `quiet`（boolean，默认 `false`），`config.set {"key":"quiet","value":true}` 打开后，动作前 baseline 采样、动作后 `settle` 等待、`hit_warning`、`alertWatch` 一并跳过，`settle` 字段不再出现在返回里。动作本身一行不改；`cmd.settle:false` 老行为不变；`blind` 模式和 `launch_app` 等首屏采样保留。净效果：每次动作少 3~5 帧截图。
+
+### 新：区域 OCR（只识别一块）
+`screen_text` 支持 `region:"x,y,w,h"`（屏幕点，逗号空格分号都认）。识别前按屏幕点→像素比例裁剪再交给 Vision，框外的东西自然不出现；坐标仍按整屏返回，`tap` 直接吃 `center_x`/`center_y`。返回新增 `ocr_region` 回显实际生效区域，没传 `region` 时该字段不出现。小于 8×8 或完全出屏就退回整屏、不报错。取舍：框得越小越快，但孤立短文本识别率会下降。
+
+### 新：空闲自动退出（横条平时不挂着）
+`JSONRPCServer` 新增 `onRequest` 回调，`handleConnection` 入口触发——任何 HTTP 请求都算一次活动（`/rpc`、`/quick`、`/logs`、`/schema` 全算）。复用已有的 2 秒 `safetyTimer` 查 `idle_exit_s`（int 0~3600，**默认 120 秒**），静默到点 `keepRunning = false`，日志写 `💤 idle Ns ≥ 120s — stopping the runner`，XCTest 会话结束、系统那条「Automation Running」横条随之消失。
+- 有请求在跑不会误退（单个 RPC 预算上限 30 秒）。
+- **退出后不会自动拉起**，下次要重新走一次 `zhangduo://start`（自愈留到下一版）。
+- 不想用：`config.set {"key":"idle_exit_s","value":0}` 回到常驻；想更激进：`value=60`，实际 2 秒一查。
+
+### 修：滑动护栏可清零
+以前同一页连做几次无效滑动后会被护栏锁死。新增 `habitResetMethods`（`elements`/`page_source`/`page_diff`/`page_signature`/`find_element`/`find_and_tap`/`tap`/`type`/`wait_change`/`scroll_until_stable`），成功即清零并写日志 `✅ [method] cleared N ...`；拒绝文案重写成「前几次页面完全没变」+ 两条可执行修法（读页面按 ref 动手，或 `force:true`）。
+
+### 修：elements 不再返回屏外元素
+`visible_only` 判据从「frame 有交集」改成「中心点在屏内」，屏高 874 上 `y=885` 的节点不再列出；新增 `offscreen_skipped`/`offscreen_hint`、`unlabeled_skipped`/`unlabeled_hint`；新增 `nav_bar` 字段单独捞导航栏按钮（最多 6 条，不占 `items` 的 60 条额度，返回按钮以上一屏标题作 label）。全仓面向 AI 的文案里 `scroll_to_element` 清零。
+
+### 修：键盘遮挡不再硬点
+点输入框后键盘升起会把按钮顶到键盘下，`isHittable` 常仍报 `true`，之前一律放行，触摸实际落在键盘键上。现在改用几何判定：元素中心 `midY > 键盘上沿 + 4` 即拒绝（`covers_from_y` 含中文候选栏约 45pt 修正），拒绝文案给两条修法——先收键盘再重读 `elements`，或键盘在时重读用当时的 ref；`force:true` 可跳过。`elements` 侧同步扣掉键盘覆盖区，被挡的节点改为计数 `keyboard_covered_skipped` + `keyboard_covered_hint`。
+- 副作用：`tap` by ref 每次多一次键盘探测（capped shallow snapshot，有 `isSlowTree`/`justLaunched` 保护）。
+- **不做**：不阻止键盘弹出——`becomeFirstResponder` 是目标 App 内部行为，XCUITest 拦不住。
+
+### 新：真常亮（B 方案）
+新增 `set_autolock` 与 `GET /quick?action=autolock&value=never`：走 设置→显示与亮度→自动锁定，四步导航后回读确认，`applied` 只有回读值与请求匹配才为 `true`；失败回 `applied:false` + 卡住的 `stage` 与当时屏上文字。`restore_app` 默认 `true`，只碰「自动锁定」这一个开关，总预算 26 秒。取值 `never/off/永不`、`30s`、`1min`、`2min`、`3min`、`4min`、`5min`。
+
+### 怎么验
+1. 护栏：连做 4 次无效滑动被拒 → `elements` 读一次、`tap` 一个 ref、再滑动应成功，日志见 `✅ ... cleared`。
+2. 屏外过滤：设置首页 `elements` 不应出现中心在屏外的节点，返回按钮在 `nav_bar`。
+3. 常亮：`/quick?action=autolock&value=never` 回 `applied:true`、`after`「永不」；`value=2min` 可还原。
+4. 键盘遮挡：打完字键盘竖起时 `elements` 不列被盖住的按钮、带 `keyboard_covered_skipped`；旧 ref `tap` 报 `can't be tapped: the on-screen keyboard covers it ...`。
+5. quiet：开 `quiet` 后动作返回无 `settle`，关掉后 `settle` 回来。
+6. 区域 OCR：`screen_text {"region":"0,300,393,200"}` 带 `ocr_region`，`y` 落在 300~500，直接 `tap` 能点到；非法值退回整屏。
+7. 空闲退出：`idle_exit_s=60` 后静默一分钟，日志 `💤 idle ...`、横条消失、RPC 连不上（预期），`zhangduo://start` 恢复。
+
+---
+
 ## 1.0.37（38）
 
 **这一版的主题：App 里那两页真的能用了，慢读默认不再慢。**
