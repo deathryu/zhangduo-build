@@ -224,7 +224,8 @@ extension ActionHandler {
 
         func reply(_ attempted: Bool, _ succeeded: Bool, _ reason: String, _ detail: String,
                    extra: [String: JSONValue] = [:]) -> [String: JSONValue] {
-            var out = vault.status(locked: monitor.isLocked)
+            // 解锁刚成功时通知回调还没到，缓存值可能仍是 locked；这里要的是确切值。
+            var out = vault.status(locked: monitor.refreshLockState())
             out["attempted"] = .bool(attempted)
             out["succeeded"] = .bool(succeeded)
             out["reason"] = .string(reason)

@@ -218,10 +218,8 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "is_locked",
-            description: "Check if the screen is locked",
+            description: "Check if the screen is locked, and whether a passcode is stored so the caller knows it can unlock on its own. Refreshes the state before answering rather than reporting a possibly stale cached value."
             returns: "{locked, has_password}"
-
-            returns: "Lock state boolean"
         ),
         RPCMethodDef(
             name: "set_unlock_password",
