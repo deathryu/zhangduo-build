@@ -1,3 +1,35 @@
+## 1.0.45（46）
+
+**这一版修 `unlock_now` 一调就报 `Must be called on the main thread`。**
+
+### 修：`unlock_now` 不在主线程名单里
+
+XCTest 的 UI 调用要在主线程做。`iCTRLUITests` 里有一张 `mainThreadMethods` 名单，命中就把整个方法搬到主线程：
+`tap`、`page`、`lock`、`unlock` 都在里面，**`unlock_now` 漏了**——从 `unlock` 里转调时它在主线程，直接调用时却在后台线程，第一个 XCUITest 调用就撞断言。
+
+- `mainThreadMethods` 补 `unlock_now`。
+- 连带修 `relock_after_s`：延迟回锁原来在后台队列直接按电源键，同样要主线程，改为显式跳回主线程。
+
+### 改：把按键压进调用方的 6 秒超时
+
+`unlock_now` 整段在主线程跑，慢一点就会撞客户端 6 秒超时（1.0.43 的 `elements` 就是这样）。
+逐位 `key.tap()` 每位一次 testmanagerd 往返，6 位就是 6 次，占掉大半预算。
+
+- 密码键改为一次坐标合成连点（`FastActionHandler.tapSequence`），一个事件记录排完 6 下，少 5 次往返。
+- 合成连点没有回执：等 1.2 秒看锁屏有没有解除，没解除就回退逐个元素点按，行为与旧版一致。
+- 唤醒等待 0.45→0.35 秒，位间隔 0.12→0.10 秒，解锁等待 4.0→2.5 秒（成功即返回，只影响失败时的等待）。
+- 服务端预算 `extendedTimeoutMethods` 补 `unlock_now`（6→15 秒），避免超时后堵住后续调用。
+
+### 加：阶段日志与 `key_mode`
+
+失败时不再是黑盒，`logs` 里能看到走到哪一步：
+
+```
+🔓 unlock stage: wake / keypad / type / wait-unlock
+```
+
+返回体新增 `key_mode`：`sequence`（合成连点成功）或 `element`（回退逐个点按）。
+
 ## 1.0.44（45）
 
 **这一版做的是「手机常态锁着」这件事：锁着的时候，工具得知道自己锁着。**

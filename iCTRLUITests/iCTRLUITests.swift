@@ -2001,7 +2001,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
         "launch_app", "activate_app", "terminate_app",
 
-        "home", "lock", "unlock",
+        "home", "lock", "unlock", "unlock_now",
 
         // device_info reads app.frame to report the coordinate space. That is an
 
@@ -2580,7 +2580,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
     // there invites a retry that enters the text twice.
 
-    private static let extendedTimeoutMethods: Set<String> = ["page_source", "find_and_tap", "screen_text", "type", "page_signature"]
+    private static let extendedTimeoutMethods: Set<String> = ["page_source", "find_and_tap", "screen_text", "type", "page_signature", "unlock_now"]
 
     private static let extendedRpcTimeout: TimeInterval = 15
 

@@ -256,14 +256,16 @@ extension ActionHandler {
                 "The screen was not locked, so nothing was typed."), nil)
         }
 
+        iCTRLUITests.logBuffer.append("🔓 unlock stage: wake")
         // 1) 点亮屏幕。电源键是toggle——已经亮着再按会熄屏，所以先量亮度。
         if let luma = averageLuma(), luma < 0.06 {
             monitor.wakeScreen()
             trail.append("woke-screen")
-            Thread.sleep(forTimeInterval: 0.45)
+            Thread.sleep(forTimeInterval: 0.35)
         }
 
         // 2) 上滑到密码键盘。第一次上滑经常只是滑走一条通知，所以给两次机会。
+        iCTRLUITests.logBuffer.append("🔓 unlock stage: keypad")
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         var keys = passcodeKeys(springboard)
         var swipes = 0
@@ -281,25 +283,54 @@ extension ActionHandler {
         }
 
         // 3) 按键。密码只在内存里过一遍，不进 trail、不进日志。
-        var tapped = 0
+        //    优先用坐标一次合成连点：一个事件记录里排完 6 下，比逐个元素 tap
+        //    少 5 次 testmanagerd 往返（每次约 0.3s）。这是把总耗时压进调用方
+        //    6 秒超时的关键。合成事件若锁屏不收，回退逐个元素 tap，与旧版一致。
+        iCTRLUITests.logBuffer.append("🔓 unlock stage: type")
+        var keyPoints: [CGPoint] = []
         for ch in password {
             guard let key = keys[String(ch)] else {
                 return (reply(true, false, "key_missing",
-                    "The keypad has no '\(ch)' key, so this passcode screen is not a plain numeric keypad. Stopped after \(tapped) keys.",
-                    extra: ["digits_entered": .int(tapped)]), nil)
+                    "The keypad has no '\(ch)' key, so this passcode screen is not a plain numeric keypad. Stopped after \(keyPoints.count) keys.",
+                    extra: ["digits_entered": .int(keyPoints.count)]), nil)
             }
-            key.tap()
-            tapped += 1
-            Thread.sleep(forTimeInterval: 0.12)
+            keyPoints.append(CGPoint(x: key.frame.midX, y: key.frame.midY))
+        }
+        var tapped = 0
+        var keyMode = "sequence"
+        let keyPad = FastActionHandler(app: springboard)
+        if keyPad.tapSequence(keyPoints, gap: 0.08) {
+            tapped = keyPoints.count
+            // 合成连点没有回执：等一小会儿看锁屏有没有解除，没解除就当没送达。
+            if !waitFor(1.2, until: { !monitor.refreshLockState() }) {
+                keyMode = "element"
+                tapped = 0
+                for ch in password {
+                    guard let key = keys[String(ch)] else { break }
+                    key.tap()
+                    tapped += 1
+                    Thread.sleep(forTimeInterval: 0.10)
+                }
+            }
+        } else {
+            keyMode = "element"
+            for ch in password {
+                guard let key = keys[String(ch)] else { break }
+                key.tap()
+                tapped += 1
+                Thread.sleep(forTimeInterval: 0.10)
+            }
         }
         trail.append("tapped")
 
         // 4) 等锁屏解除。iOS 在最后一位就自动提交，这里只是等结果。
-        let unlocked = waitFor(4.0) { !monitor.refreshLockState() }
+        iCTRLUITests.logBuffer.append("🔓 unlock stage: wait-unlock")
+        let unlocked = waitFor(2.5) { !monitor.refreshLockState() }
         if unlocked {
             vault.resetFailures()
             trail.append("unlocked")
-            var extraOut: [String: JSONValue] = [:]
+            var extraOut: [String: JSONValue] = [:]
+            extraOut["key_mode"] = .string(keyMode)
             var foreground = ForegroundApp.currentBundleID() ?? "unknown"
             // 解锁完停在主屏，调用方接下来要操作的那个 App 已经不在了。给一个
             // 可选的「回来吧」：显式传 restore_app 就把它拉回前台，省掉调用方
@@ -319,18 +350,23 @@ extension ActionHandler {
             if let s = cmd.rawParams?["relock_after_s"]?.doubleValue, s > 0 {
                 let delay = min(s, 3600)
                 extraOut["relock_after_s"] = .int(Int(delay))
-                DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak monitor] in
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self, weak monitor] in
                     guard let monitor = monitor else { return }
-                    do {
-                        try monitor.lockScreen(withTimeout: 5.0)
-                        // 日志数组归主线程管，后台直接 append 会撞车。
-                        DispatchQueue.main.async {
-                            iCTRLUITests.logBuffer.append("🔒 relock after \(Int(delay))s")
+                    // pressLockButton 与其它 XCUITest 调用一样要主线程，这里显式跳过去。
+                    var why: String?
+                    if let owner = self {
+                        why = owner.runOnMain { () -> String? in
+                            do { _ = try monitor.lockScreen(withTimeout: 5.0); return nil }
+                            catch { return error.localizedDescription }
                         }
-                    } catch {
-                        let why = error.localizedDescription
-                        DispatchQueue.main.async {
+                    } else {
+                        why = "runner gone"
+                    }
+                    DispatchQueue.main.async {
+                        if let why = why {
                             iCTRLUITests.logBuffer.append("🔒 relock failed: \(why)")
+                        } else {
+                            iCTRLUITests.logBuffer.append("🔒 relock after \(Int(delay))s")
                         }
                     }
                 }
@@ -343,7 +379,7 @@ extension ActionHandler {
         iCTRLUITests.logBuffer.append("🔒 unlock_now failed (\(failures)/\(UnlockVault.maxFailures))")
         return (reply(true, false, "wrong_password",
             "Typed \(tapped) digits and the screen stayed locked. That is \(failures) of \(UnlockVault.maxFailures) allowed failures; the count resets on a successful unlock or on set_unlock_password.",
-            extra: ["digits_entered": .int(tapped)]), nil)
+            extra: ["digits_entered": .int(tapped), "key_mode": .string(keyMode)]), nil)
     }
 
     // MARK: 自动解锁的零件
