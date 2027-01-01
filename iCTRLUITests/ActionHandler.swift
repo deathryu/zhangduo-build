@@ -3010,13 +3010,15 @@ class ActionHandler {
             var written = 0
             var trunc: ObjCBool = false
             let viewport = visibleArea(of: bid)
+            // 截没截断都用：这棵树已经限了深度和可见区，没截断只说明页面小，
+            // 结果反而更全；为了等一个「必须截断」再去读整棵树是本末倒置。
             if let root = ForegroundApp.boundedSnapshot(forBundleID: bid, maxDepth: 26, maxChildren: 20),
                let text = ForegroundApp.renderBoundedSnapshot(root, maxDepth: 26, maxElements: 400,
                                                               visibleRect: viewport,
                                                               nodesWritten: &written, truncated: &trunc),
-               trunc.boolValue {
+               !text.isEmpty {
                 body = text
-                mode = "bounded"
+                mode = trunc.boolValue ? "bounded" : "bounded_full"
             }
         }
         guard let text = body else { return nil }
@@ -3054,7 +3056,9 @@ class ActionHandler {
                                  .double(node.frame.width), .double(node.frame.height)]),
             ]))
         }
-        guard seen > 0, !items.isEmpty else { return nil }
+        // 解析出节点但全被过滤（纯文本页 / 全都屏外）：这就是答案。
+        // 为了把一个空结果填满再去读整棵树，只会把一个快的空答案换成一个慢的空答案。
+        guard seen > 0 else { return nil }
         let ms = Int(((nowMonotonic - started) * 1000).rounded())
         var result: [String: JSONValue] = [
             "items": .array(items),
@@ -3131,14 +3135,6 @@ class ActionHandler {
             return (nil, Self.badRequest("elements needs to know which app to read: the front app could not be " +
                                         "resolved. Call device_info first and pass bundle_id."))
         }
-        guard let root = try? XCUIApplication(bundleIdentifier: bid).snapshot() else {
-            return (nil, JSONRPCError(code: -32000, message:
-                "Could not read the view tree of \(bid). The screen may be locked, the app mid-launch, or the tree " +
-                "too large for one snapshot: call status / device_info, then retry once. If it keeps failing, " +
-                "page_source is the fallback reader.",
-                data: nil))
-        }
-
         let screen = CGRect(x: 0, y: 0, width: pointSize.width, height: pointSize.height)
         let visibleOnly = cmd.visibleOnly ?? true
         let interactiveOnly = cmd.interactiveOnly ?? true
@@ -3162,6 +3158,17 @@ class ActionHandler {
             out["read_ms"] = .int(fast.ms)
             return (out, nil)
         }
+        // 快路径没接住才付整树快照的代价。snapshot() 在复杂页面上本身就要 6 秒
+        // 以上，放在快路径之前等于每次先撞一次客户端超时，快路径永远跑不到——
+        // 这就是 read_mode / read_ms 一直不出现的缘故。
+        guard let root = try? XCUIApplication(bundleIdentifier: bid).snapshot() else {
+            return (nil, JSONRPCError(code: -32000, message:
+                "Could not read the view tree of \(bid). The screen may be locked, the app mid-launch, or the tree " +
+                "too large for one snapshot: call status / device_info, then retry once. If it keeps failing, " +
+                "page_source is the fallback reader.",
+                data: nil))
+        }
+
 
         func actionable(_ typeName: String) -> Bool {
             switch typeName {
@@ -3912,6 +3919,33 @@ class ActionHandler {
         return out
     }
 
+    /// Settings reopens where it was left, so a run that died on 开发者模式 leaves
+    /// the next one looking at a sub-page that has no 显示与亮度 row on it at all.
+    /// Back out to the root first — five taps at most, the row re-checked after
+    /// each one, so an already-correct screen costs a single lookup.
+    private static func backToSettingsRoot(_ app: XCUIApplication, deadline: Double) -> Bool {
+        func rowVisible() -> Bool {
+            Self.autolockFind(app, labels: ["显示与亮度", "Display & Brightness"],
+                              timeout: 0.4, deadline: deadline) != nil
+        }
+        if rowVisible() { return true }
+        for _ in 0..<5 {
+            guard Date().timeIntervalSince1970 < deadline else { return false }
+            let nav = app.navigationBars.element(boundBy: 0)
+            guard nav.exists else { return false }
+            let back = nav.buttons.element(boundBy: 0)
+            guard back.exists, back.isHittable else { return false }
+            // On the root the only bar button is 编辑: tapping it opens a menu
+            // instead of going back, and the loop would spin there forever.
+            let name = back.label
+            if name.isEmpty || name == "编辑" || name == "Edit" { return false }
+            back.tap()
+            usleep(450_000)
+            if rowVisible() { return true }
+        }
+        return rowVisible()
+    }
+
     /// Bring an app to the front from a background (RPC) thread.
     /// -[XCUIApplication activate] asserts it runs on the main thread (iOS 27:
     /// "must be called on the main thread"), and this handler runs on the RPC
@@ -3968,6 +4002,14 @@ class ActionHandler {
             return fail("the Settings app did not come up", app: nil)
         }
         steps.append(.string("opened Settings"))
+
+        // 设置会记住上次停在哪一页：上次验收挂在「开发者模式」，这次就该先退回
+        // 根页，而不是在一个子页里找一个只有根页才有的行。
+        if !Self.backToSettingsRoot(prefs, deadline: deadline) {
+            stage = "back to Settings root"
+            return fail("Settings is still on a sub-page (no 显示与亮度 row on it)", app: prefs)
+        }
+        steps.append(.string("Settings at root"))
 
         stage = "open 显示与亮度"
         guard let brightnessRow = Self.autolockFind(prefs, labels: ["显示与亮度", "Display & Brightness"],
@@ -9661,7 +9703,7 @@ class ActionHandler {
     /// page cost ~1.7s per call, so one read is reused inside this window.
     /// fresh=true always pays for a new fetch.
     private static var pageCache: (bundle: String, cap: Int, at: TimeInterval, read: PageRead)?
-    private static var pageCacheMs: Double = 700
+    private static var pageCacheMs: Double = 2500
 
     /// Depth-first lines straight into one array.
     ///
@@ -9682,7 +9724,8 @@ class ActionHandler {
     }
 
     private func pageRead(_ bundleId: String, fresh: Bool = false,
-                          maxNodes: Int = 800, maxDepth: Int = 40) -> PageRead {
+                          maxNodes: Int = 800, maxDepth: Int = 40,
+                          preferShallow: Bool = false) -> PageRead {
         if !fresh, Self.pageCacheMs > 0, let c = Self.pageCache,
            c.bundle == bundleId, c.cap == maxNodes,
            nowMonotonic - c.at < Self.pageCacheMs / 1000.0 {
@@ -9690,6 +9733,21 @@ class ActionHandler {
                             snapshotMs: 0, walkMs: 0, cached: true, nodes: c.read.nodes)
         }
         let t0 = nowMonotonic
+        // 浅读优先（只给聊天类读法开）：屏上可见的 cell 是另一条路，不走
+        // snapshot()，长聊天页上两三百毫秒就回来。接不住（不是列表 / 树太小 /
+        // cell 之间有缺口）才付整树快照的代价——和 elements 的快路径同一个退路。
+        if preferShallow, let shallow = visibleListBody(bundleId, verifyFresh: false),
+           shallow.rows >= 60 || shallow.cells >= 15 {
+            let read = PageRead(text: blankedNumbers(shallow.body),
+                                rawLines: shallow.body.components(separatedBy: "\n"),
+                                snapshotMs: 0,
+                                walkMs: Double(shallow.ms),
+                                cached: false,
+                                nodes: shallow.rows)
+            Self.pageCache = (bundleId, maxNodes, nowMonotonic, read)
+            iCTRLUITests.logBuffer.append("⚡️ page_read \(bundleId): shallow \(shallow.cells) cells, \(shallow.ms)ms")
+            return read
+        }
         let app = XCUIApplication(bundleIdentifier: bundleId)
         var rawLines: [String] = []
         if let root = try? app.snapshot() {
@@ -10766,7 +10824,7 @@ class ActionHandler {
         let wantRaw = p["last"]?.intValue ?? cmd.maxElements ?? 12
         let want = min(max(wantRaw, 1), 60)
         let fresh = p["fresh"]?.boolValue == true
-        let read = pageRead(bundle, fresh: fresh)
+        let read = pageRead(bundle, fresh: fresh, preferShallow: true)
         let nodes = Self.parseRenderedNodes(read.rawLines)
         let screen = pointSize
         let screenH = Double(screen.height) > 0 ? Double(screen.height) : 812
@@ -10854,7 +10912,7 @@ class ActionHandler {
         let bundle = cmd.bundleId ?? resolveForegroundBundleId() ?? "com.apple.springboard"
         let band = min(max(p["band"]?.doubleValue ?? 160, 40), 400)
         let fresh = p["fresh"]?.boolValue == true
-        let read = pageRead(bundle, fresh: fresh)
+        let read = pageRead(bundle, fresh: fresh, preferShallow: true)
         let nodes = Self.parseRenderedNodes(read.rawLines)
 
         // Node frames live in the page's scroll-content space: a chat transcript

@@ -1,3 +1,37 @@
+## 1.0.43（44）
+
+**这一版只做一件事：把「6 秒超时」的根子拔掉——快路径写好了却一直排在整树快照后面，等于没写。**
+
+### 修：elements / chat_anchors 的 6 秒超时
+
+上一版给 `elements` 加了长列表快路径，实测仍是 6.1 秒，而且返回里没有 `read_mode` / `read_ms`。这两个字段只在快路径命中时才写；它们不出现，说明快路径根本没跑到。
+
+根子在 `elements` 进门第一件事：先做一次 `XCUIApplication(bundleIdentifier:).snapshot()`，也就是把整棵树读一遍，然后才轮到快路径。复杂页面（聊天页、设置页）单这一次快照就要 6 秒以上，客户端的 6 秒超时在那一行就断了，后面写得再快也没机会执行。
+
+- `elements`：整树 `snapshot()` 挪到快路径之后，只有快路径没接住才付这份代价。
+- `elements`：快路径的第二档（限深度 + 只渲染可见区）不再要求「必须截断」才用。页面小、没截断，那就是完整答案，没有理由为了等一个截断标记再去读整棵树。
+- `elements`：解析出节点但全被过滤（纯文本页 / 全在屏外）时直接回空结果，不再退回整树——那只会把一个快的空答案换成一个慢的空答案。
+- `pageRead`：新增浅读优先分支，只给聊天类读法（`chat_anchors`、`chat_messages`）开。走的还是 visibleListBody 那条不走 snapshot 的路，接不住才回落整树。
+- 页面缓存窗口 700ms → 2500ms。一轮里 `page_signature` → `page_diff` → `chat_anchors` 问的是同一屏，700ms 常常刚好过期，于是同一棵树被读了三次。
+
+返回里现在应该能看见 `read_mode`（`visible_list` / `bounded` / `bounded_full`）和 `read_ms`。
+
+### 修：set_autolock 撞上「设置停在子页」
+
+上次失败在 `stuck at: open 显示与亮度 — no 显示与亮度 row on the Settings home screen`：设置 App 会记住上次停在哪一页，验收时留在了「开发者模式」，下次进去就找不到只有根页才有的那一行。
+
+- 新增回根页预处理：进去先看有没有「显示与亮度」，没有就点左上返回，最多五次，每点一次重新确认。
+- 根页那个位置是「编辑」不是「返回」，点它只会弹菜单，所以认出来就直接停，不在那儿空转。
+- 还是回不去就明确报 `Settings is still on a sub-page`，并把当时屏上的文字一起带回来。
+
+### 不变
+
+`unlock_status` / `set_unlock_password` / `clear_unlock_password` / `unlock_now`、`script.save` 的 schema、`script.schema`、`script.run` 的参数校验，行为与 1.0.42 完全一致。
+
+### 已知仍会慢
+
+`page_source` 走的还是整树读——它的语义就是「整棵树」，浅读会给一个不完整的答案。acceptance 脚本里如果主要是拿 `page_source` 循环，还是会慢；改用 `elements` 或 `chat_anchors`，或者依赖 2.5 秒缓存。
+
 ## 1.0.42（43）
 
 **这一版四件事：让 Runner 自己会解锁、让脚本自己会声明参数、把 set_autolock 的主线程报错修掉、让 elements 在大页面上不再等满 6 秒。**
