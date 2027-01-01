@@ -288,9 +288,10 @@ struct UnlockTuningView: View {
         ]),
         Group(title: "盲点键盘", knobs: [
             Knob(key: "unlock_keypad_blind", title: "盲点模式", def: 1, min: 0, max: 1, step: 1, isInt: true,
-Knob(key: "unlock_dry_run", title: "干跑（只验页面不输入）", def: 0, min: 0, max: 1, step: 1, isInt: true,
-         note: "1 = 只确认上滑后真到了密码页并算出按键坐标，不输入、不计失败")
                  note: "密码键盘不在可读元素树里，读不到数字。打开后不再找元素，直接按下面四个数摆出的网格点。",
+                 intNames: ["关", "开"]),
+            Knob(key: "unlock_dry_run", title: "干跑（只验页面不输入）", def: 0, min: 0, max: 1, step: 1, isInt: true,
+                 note: "1 = 只确认上滑后真到了密码页并算出按键坐标，不输入、不计失败",
                  intNames: ["关", "开"]),
             Knob(key: "unlock_keypad_left_x", title: "第 1 列圆心 X", def: 99.0, min: 0, max: 400, step: 0.5, isInt: false, unit: "pt"),
             Knob(key: "unlock_keypad_col_gap", title: "列间距", def: 101.7, min: 0, max: 300, step: 0.1, isInt: false, unit: "pt"),
@@ -299,11 +300,12 @@ Knob(key: "unlock_dry_run", title: "干跑（只验页面不输入）", def: 0, 
         ], footer: "单位是屏幕点（pt，左上原点）。402×874 机型实测：99 / 101.7 / 341 / 95.7，按键圆直径约 77pt。换机型只调这四个数。"),
         Group(title: "按键与等待", knobs: [
             Knob(key: "unlock_tap_gap_s", title: "逐位间隔", def: 0.08, min: 0.02, max: 0.60, step: 0.01, isInt: false, unit: "秒"),
-Knob(key: "unlock_tap_same_gap_s", title: "同位间隔", def: 0.45, min: 0.05, max: 1.50, step: 0.05, isInt: false, unit: "秒",
-         note: "连续两位号码相同时额外拉开的间隔，防被当成双击")
+            Knob(key: "unlock_tap_same_gap_s", title: "同位间隔", def: 0.45, min: 0.05, max: 1.50, step: 0.05, isInt: false, unit: "秒",
+                 note: "连续两位号码相同时额外拉开的间隔，防被当成双击"),
             Knob(key: "unlock_tap_verify_s", title: "连点后校验", def: 1.2, min: 0.2, max: 6, step: 0.1, isInt: false, unit: "秒"),
-Knob(key: "unlock_tap_probe", title: "逐位回读圆点", def: 1, min: 0, max: 1, step: 1, isInt: true,
-         note: "1 = 每点一位回读圆点数写进日志，定位丢在哪一位")
+            Knob(key: "unlock_tap_probe", title: "逐位回读圆点", def: 1, min: 0, max: 1, step: 1, isInt: true,
+                 note: "1 = 每点一位回读圆点数写进日志，定位丢在哪一位",
+                 intNames: ["关", "开"]),
             Knob(key: "unlock_wait_s", title: "等解锁结果", def: 2.5, min: 0.3, max: 10, step: 0.1, isInt: false, unit: "秒"),
         ]),
     ]
