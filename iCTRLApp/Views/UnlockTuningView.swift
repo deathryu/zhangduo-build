@@ -288,8 +288,8 @@ struct UnlockTuningView: View {
         ]),
         Group(title: "盲点键盘", knobs: [
             Knob(key: "unlock_keypad_blind", title: "盲点模式", def: 1, min: 0, max: 1, step: 1, isInt: true,
-                 intNames: ["关", "开"],
-                 note: "密码键盘不在可读元素树里，读不到数字。打开后不再找元素，直接按下面四个数摆出的网格点。"),
+                 note: "密码键盘不在可读元素树里，读不到数字。打开后不再找元素，直接按下面四个数摆出的网格点。",
+                 intNames: ["关", "开"]),
             Knob(key: "unlock_keypad_left_x", title: "第 1 列圆心 X", def: 99.0, min: 0, max: 400, step: 0.5, isInt: false, unit: "pt"),
             Knob(key: "unlock_keypad_col_gap", title: "列间距", def: 101.7, min: 0, max: 300, step: 0.1, isInt: false, unit: "pt"),
             Knob(key: "unlock_keypad_top_y", title: "第 1 行圆心 Y", def: 341.0, min: 0, max: 1200, step: 0.5, isInt: false, unit: "pt"),
