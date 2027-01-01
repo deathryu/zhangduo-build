@@ -12,6 +12,31 @@
 
 ---
 
+## airules | 0. AI 使用须知（红线）
+
+**先读这一节，再看别的。** 下面六条是硬约束，不是建议：违反了会拿到 `warning`，连续违反会拿到 `refused`——那时要显式传 `force:true` 才放行。
+
+| 编号 | 红线 | 换成什么 |
+| --- | --- | --- |
+| R1 | 动手之前先读结构，禁止用截图或 OCR 代替定位 | `elements{"interactive_only":true}` / `page_source{"visible_only":true}` |
+| R2 | OCR 只做兜底：同一页 `find_element` 明确 not found 之后才用 `screen_text`，用完立刻回到元素树 | `elements` → `tap{"ref":"el_12"}` |
+| R3 | 禁止盲拖：滑动前说清在找什么，滑完用 `page_signature` / `page_diff` 验证；连续两次没变化必须停（服务端也会记：连续 3 次没动，下一次手势直接拒绝，`force:true` 放行） | `page_diff` |
+| R4 | 长列表一次到底，用 `scroll_until_stable`，不许边滚边读 | `scroll_until_stable{"max_scrolls":6}` |
+| R5 | 定位只用 `ref`，不抄 frame / 坐标去点 | `tap{"ref":"..."}` |
+| R6 | 要点的东西树里没有：先 `elements` 或 `page_source` 全量再判断，不要直接上 OCR | `elements{"interactive_only":false}` |
+
+**每个方法都有两句话跟着数据走**：`GET /manual?format=json` 里每个方法条目带 `avoid_when`（什么情况下别用它）和 `prefer`（该用什么）；顶层 `ai_rules` 是上面这六条，`rules_version` 是它们的版本。
+
+**三条会当场纠正你**（不读文档也会撞上）：
+
+- `screen_text` 返回时，如果元素树里已经有这些字：结果带 `prefer:"element"`、命中元素的 `prefer_ref` 和 `warning`，写明下次该怎么拿 ref。
+- `swipe` / `drag` / `page` 前后页面完全没动：结果带 `no_effect:true`，别再拖，重新读页面。
+- 同一会话里反复无效（`screen_text` 连续 3 次、滑动连续 3 次没动）：先是 `warning`，再继续就是 `refused`，要 `force:true` 才放行。
+
+**让正确做法变便宜的那条**：`elements` 只回 `ref / type / label / frame`，默认 `visible_only` + `interactive_only` + `max:60`，1–2k 字符——比 OCR 便宜，比 `page_source` 小一个数量级，而且给的是能反复用的 ref。要定位就用它。
+
+---
+
 ## overview | 1. 这是什么
 
 一句话：**把 iPhone 的操作暴露成一个本机 API。**
@@ -218,8 +243,9 @@ icon_memory{"op":"match","label":"底栏第二个"}
 
 | 方法 | 花多少 | 什么时候用 |
 | --- | --- | --- |
+| `elements` | 小（1–2k 字符） | **定位首选**：当前屏有什么、ref 在哪 |
 | `page_source` | 大（长聊天页 20k+ 字符） | 需要结构：谁在谁里面、哪个可点 |
-| `screen_text` | 中 | 树里没有的字（图片上的文字） |
+| `screen_text` | 中 | 树里没有的字（图片上的文字）；定位不要用它 |
 | `page_signature` | 小 | 只想知道"还是不是同一页" |
 | `screenshot` | 巨大 | 树和 OCR 都失灵（纯图形界面） |
 

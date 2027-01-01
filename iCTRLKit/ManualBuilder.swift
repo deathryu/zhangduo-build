@@ -243,6 +243,9 @@ enum ManualBuilder {
         var out: [String] = []
         out.append("#### `\(m.name)`\n")
         out.append("**中文**：\(zh)\n")
+        let rule = ManualRules.rule(for: m.name)
+        out.append("**避免**：\(rule.avoidWhen)\n")
+        out.append("**优先**：\(rule.prefer)\n")
         out.append("**English**：\(m.description)\n")
         if m.params.isEmpty {
             out.append("**参数**：无\n")
@@ -364,8 +367,11 @@ enum ManualBuilder {
             for m in inGroup {
                 let meta = ManualZh.entry(m.name)
                 let required = m.params.filter { $0.required }.map { $0.name }
+                let rule = ManualRules.rule(for: m.name)
                 rows.append([
                     "name": m.name,
+                    "avoid_when": rule.avoidWhen,
+                    "prefer": rule.prefer,
                     "zh": meta?.zh ?? ManualZh.fallbackSummary(m.description),
                     "has_zh": meta != nil,
                     "description": m.description,
@@ -380,6 +386,10 @@ enum ManualBuilder {
         }
 
         var doc: [String: Any] = [
+            // 红线放最前：JSON 按 key 字母序列化，ai_rules 天然排第一，读索引必然先碰到它。
+            "ai_rules": ManualRules.rules.map { ["id": $0.id, "text": $0.text] },
+            "rules_version": ManualRules.version,
+            "rules_digest": ManualRules.digest,
             "name": "掌舵 zhangduo",
             "version": versionPair,
             "language": "zh",
@@ -409,8 +419,11 @@ enum ManualBuilder {
         if let method = method, let hit = RPCMethodRegistry.methods.first(where: { $0.name.lowercased() == method.lowercased() }) {
             let meta = ManualZh.entry(hit.name)
             let required = hit.params.filter { $0.required }.map { $0.name }
+            let rule = ManualRules.rule(for: hit.name)
             doc = [
                 "name": hit.name,
+                "avoid_when": rule.avoidWhen,
+                "prefer": rule.prefer,
                 "zh": meta?.zh ?? ManualZh.fallbackSummary(hit.description),
                 "description": hit.description,
                 "params": hit.params.map { ["name": $0.name, "type": $0.type, "required": $0.required, "description": $0.description] },

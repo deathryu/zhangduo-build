@@ -27,6 +27,13 @@ enum ManualZh {
     ]
 
     static let entries: [String: Entry] = [
+        // ── 读屏与感知 ────────────────────────────────────────────────
+        "elements": Entry(
+            "轻量元素清单：只回 ref / type / label / frame，1–2k 字符，比 page_source 小一个数量级。默认只给看得见的可交互项，用来定位和确认当前屏有什么。",
+            "读屏与感知",
+            #"{"jsonrpc":"2.0","id":1,"method":"elements","params":{"interactive_only":true,"max":60}}"#),
+
+
         // ── 协议与认证 ────────────────────────────────────────────────
         "config": Entry(
             "服务器设置与已授权会话管理：改端口 / 开局域网 / 撤销会话 / 停服务。",
@@ -200,5 +207,136 @@ enum ManualZh {
         }
         let body = requiredParams.map { "\"\($0)\":\"<\($0)>\"" }.joined(separator: ",")
         return "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\(name)\",\"params\":{\(body)}}"
+    }
+}
+/// AI 使用红线（R1–R6）与方法级使用禁忌的唯一真相。
+///
+/// 说明书第 0 章、`/manual?format=json` 的 `ai_rules`、`/whoami` 的摘要、以及动作返回值里的
+/// `prefer` / `warning` 都从这里取同一份文案：改一处，四个出口一起变，不会出现文档说一套、
+/// 返回值说另一套。
+enum ManualRules {
+
+    /// 规则版本：文案改一次加一。调用方据此判断自己读到的是不是新的一版。
+    static let version = "1"
+
+    struct Rule {
+        let id: String
+        let text: String
+    }
+
+    /// 六条红线，顺序即优先级。
+    static let rules: [Rule] = [
+        Rule(id: "R1", text: "动手之前先读结构：page_source{visible_only:true} 或 elements，禁止用截图或 OCR 代替定位。"),
+        Rule(id: "R2", text: "OCR 只做兜底：同一页先 find_element 明确 not found，才允许 screen_text；用完立刻回到元素树。"),
+        Rule(id: "R3", text: "禁止盲拖：每次滑动前说清在找什么，滑完用 page_signature / page_diff 验证；连续两次没变化必须停。"),
+        Rule(id: "R4", text: "长列表一次到底：用 scroll_until_stable，不许边滚边读。"),
+        Rule(id: "R5", text: "定位只用 ref，不抄 frame / 坐标去点。"),
+        Rule(id: "R6", text: "要点的东西树里没有：先 elements{interactive_only:true} 或 page_source 全量再判断，不要直接上 OCR。"),
+    ]
+
+    /// 一行摘要：塞进 /whoami 与首次响应，不读文档也能先看到。
+    static var digest: String {
+        "AI 红线 v\(version)——R1 先读树（elements / page_source{visible_only:true}）· R2 OCR 只做兜底（同页 find_element 明确 not found 之后）· "
+            + "R3 禁止盲滑（滑完用 page_signature / page_diff 验证，连续两次没变化必须停；连续 3 次没动后下一次手势会被拒，force:true 放行）· R4 长列表用 scroll_until_stable，边滚边读是错的 · "
+            + "R5 只用 ref 定位 · R6 树里没有先全量读树，不要直接 OCR。全文：GET /manual?section=airules"
+    }
+
+    struct MethodRule {
+        let avoidWhen: String
+        let prefer: String
+    }
+
+    /// 特例：真正会把人教错的那几个方法。
+    private static let byMethod: [String: MethodRule] = [
+        "elements": MethodRule(
+            avoidWhen: "把 max 调到 60 以上，或拿它当全文读（要看全文用 page_source）",
+            prefer: "定位和确认用这一条：ref + 位置，1–2k 字符"),
+        "screen_text": MethodRule(
+            avoidWhen: "元素树里已经有这些字（同页 find_element / elements 能拿到就不要 OCR）",
+            prefer: "elements{interactive_only:true} 或 find_element → tap{ref}"),
+        "screenshot": MethodRule(
+            avoidWhen: "想读屏幕上的内容（一张图几十万字符，上下文一次就废了）",
+            prefer: "elements / page_source{visible_only:true}；只有纯图形界面才截图"),
+        "page_source": MethodRule(
+            avoidWhen: "只想知道当前屏有哪些可点项（长页面 20k+ 字符），或拿它当定位循环",
+            prefer: "elements{interactive_only:true}；要看层级结构再用 page_source"),
+        "find_element": MethodRule(
+            avoidWhen: "没确认 not found 就先换 OCR 或改点坐标",
+            prefer: "elements{interactive_only:true} 先看清单，再 find_element 拿 ref"),
+        "find_and_tap": MethodRule(
+            avoidWhen: "元素树里没有这个元素时反复重试（它不会凭空出现）",
+            prefer: "先 find_element 确认存在，再 tap{ref}"),
+        "tap": MethodRule(
+            avoidWhen: "用 x/y 盲点；悬浮窗、旋转、滚动都会让坐标偏",
+            prefer: "tap{ref}"),
+        "swipe": MethodRule(
+            avoidWhen: "不知道要找什么就滑；同一屏连续滑两次页面没变化还在滑",
+            prefer: "elements{visible_only:true} 先看结构，或 scroll_until_stable 一次到底"),
+        "page": MethodRule(
+            avoidWhen: "只想读当前屏就翻页（翻页会把 ref 全换掉）",
+            prefer: "elements{visible_only:true}；确实要翻才翻"),
+        "drag": MethodRule(
+            avoidWhen: "用拖拽代替滚动去找元素",
+            prefer: "scroll_until_stable，或 elements 定位后 tap{ref}"),
+        "scroll_until_stable": MethodRule(
+            avoidWhen: "只想读当前屏（这是滚到底的工具，会把页面带走）",
+            prefer: "elements{visible_only:true} 读当前屏"),
+        "page_signature": MethodRule(
+            avoidWhen: "拿它当唯一依据判断页面内容（它只给 hash 和锚点）",
+            prefer: "滑动前后比它，确认动作真的动了页面"),
+        "page_diff": MethodRule(
+            avoidWhen: "想读内容（它只回变化区域的坐标，不回文字）",
+            prefer: "判断动作有没有生效；读内容用 elements / page_source"),
+        "wait_change": MethodRule(
+            avoidWhen: "用它代替读屏（等到了还是要读）",
+            prefer: "元素树直接读一次；确实要等变化时才用"),
+        "wait": MethodRule(
+            avoidWhen: "用它猜动画时长（白等）",
+            prefer: "wait_change 或直接读一次页面"),
+        "type": MethodRule(
+            avoidWhen: "先 tap 输入框再 type（键盘可能弹在别处）",
+            prefer: "type 自带聚焦；要指定框就传 ref"),
+        "pasteboard_get": MethodRule(
+            avoidWhen: "拿它代替读屏或元素读取（跨 App 剪贴板会被系统拦）",
+            prefer: "page_source / chat_messages 直接读文字"),
+    ]
+
+    /// 按组兜底：保证每个方法都拿得到两条，新方法忘了写特例也不会空着。
+    private static func byGroup(_ group: String) -> MethodRule {
+        switch group {
+        case "协议与认证":
+            return MethodRule(avoidWhen: "在一次动作序列里反复调用（每次多一个来回）",
+                              prefer: "只读一次，值留着用")
+        case "读屏与感知":
+            return MethodRule(avoidWhen: "把它当定位循环，反复读同一屏",
+                              prefer: "elements / page_source{visible_only:true} 读一次，拿 ref 复用")
+        case "操作与输入":
+            return MethodRule(avoidWhen: "用坐标盲点；悬浮窗和旋转会让坐标偏",
+                              prefer: "tap{ref}")
+        case "应用":
+            return MethodRule(avoidWhen: "反复刷同一份清单确认 App 在不在",
+                              prefer: "device_info / resolve_app 确认一次，后续直接用 bundle_id")
+        case "系统":
+            return MethodRule(avoidWhen: "用系统级动作绕过验证码、权限或安全提示",
+                              prefer: "停下来交回人处理")
+        case "脚本":
+            return MethodRule(avoidWhen: "用脚本包一步动作（多一层解析和超时）",
+                              prefer: "直接调对应的 RPC 方法")
+        case "图标记忆库":
+            return MethodRule(avoidWhen: "没先用 page_signature{visual:true} 确认，就 refresh 一遍",
+                              prefer: "page_signature{icons:true} → icon_memory{op:match}")
+        case "诊断与恢复":
+            return MethodRule(avoidWhen: "一切正常时也顺手跑一遍",
+                              prefer: "只在拿到 error 之后再调")
+        default:
+            return MethodRule(avoidWhen: "在确认结果前反复重试同一个调用",
+                              prefer: "读一次返回值，再决定下一步")
+        }
+    }
+
+    /// 某个方法的两句话。没有特例就按它的分组兜底。
+    static func rule(for method: String) -> MethodRule {
+        if let hit = byMethod[method] { return hit }
+        return byGroup(ManualZh.group(method))
     }
 }

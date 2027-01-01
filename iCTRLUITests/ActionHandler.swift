@@ -1124,7 +1124,17 @@ class ActionHandler {
         if ["drag", "home", "swipe"].contains(method) { cardCache = nil }
 
         readLaps = []
+        // 习惯固化（R3）：连续滑了没动之后，不再发手势。
+        if let refusal = habitMotionRefusal(method, cmd: cmd) { return (nil, refusal) }
+
+        let habitSignatureBefore = Self.habitMotionMethods.contains(method)
+            ? habitScreenSignature(bundleId: cmd.bundleId) : nil
+
         var result = dispatchInner(method: method, cmd: cmd)
+
+        if let habitSignatureBefore = habitSignatureBefore {
+            result = habitAnnotateMotion(method: method, cmd: cmd, before: habitSignatureBefore, result: result)
+        }
         if !readLaps.isEmpty { iCTRLUITests.logBuffer.append("🐢 \(method) slow parts: " + readLaps.joined(separator: " ")) }
 
         if settleOn, result.1 == nil, var data = result.0 {
@@ -1766,6 +1776,10 @@ class ActionHandler {
             return out
         case "find_element":
             return findElementInfo(cmd)
+        case "elements":
+
+            return elements(cmd)
+
         case "screen_text", "ocr":
             return screenText(cmd)
         case "find_and_tap":
@@ -1835,6 +1849,7 @@ class ActionHandler {
         "screenshot", "scroll_to", "search_app",
         "search_apps", "swipe", "tap",
         "screen_text", "ocr", "terminate_app", "type", "ui_tree", "unlock", "view_tree", "wait",
+        "elements",
         "set_brightness", "get_brightness", "set_idle_timer", "pasteboard_get",
         "type_text",
         "stream", "frames", "app_recent", "recent_apps",
@@ -2795,6 +2810,189 @@ class ActionHandler {
             for (k, v) in scrollOutcome(before: before, after: fingerprint()) { out[k] = v }
         }
         return (out, nil)
+    }
+
+    // MARK: - 习惯固化：AI 红线护栏
+    //
+    // 三层里的第三层：不读文档也会撞上。软提示写文档，硬信号写返回值，硬约束写拒绝。
+    // 只写文档等于没写——所以这一层在返回值里说"你刚才那一下没动"和"这些字树里本来就有"，
+    // 并在同一会话里反复犯时把动作拒掉。
+
+    /// 会移动页面的动作：前后比签名，没动就是没动。
+    private static let habitMotionMethods: Set<String> = ["swipe", "drag", "page", "page_down", "page_up"]
+    /// 连续几次"滑了没动"之后，下一次滑动直接不执行。
+    private static let scrollStrikeLimit = 3
+    /// 连续几次"树里有字还 OCR"之后拒绝 OCR（allow_ocr 可放行）。
+    private static let ocrStrikeLimit = 3
+    private static let elementsDefaultMax = 60
+    private static let elementsHardMax = 60
+    private static let elementsMaxDepth = 40
+    private static let elementsVisitCap = 1500
+
+    /// 连续"树里有字还 OCR"的次数。
+    private var ocrHabitStrikes = 0
+    /// 连续"滑了但页面没动"的次数。
+    private var scrollHabitStrikes = 0
+
+    /// 滑动前后的轻量签名：静态文字的首/中/末条 + 条数。
+    ///
+    /// 只回答一个问题——这一下到底动了没有——所以它比 page_signature 的整树读便宜得多：
+    /// 一次 staticTexts 查询的零头，几十毫秒，而 page_signature 在大页面上要几百毫秒。
+    private func habitScreenSignature(bundleId: String?) -> String? {
+        let bid = bundleId ?? resolveForegroundBundleId()
+        guard let bid = bid, !bid.isEmpty, bid != "com.apple.springboard" else { return nil }
+        let target = XCUIApplication(bundleIdentifier: bid)
+        let texts = target.staticTexts
+        // 一个屏上连三条静态文字都没有（纯图形/视频页），这个签名判不了"动没动"：
+        // 直接说判不了，比误报 no_effect 好——误报会一路累计到拒绝滑动。
+        guard texts.count >= 3 else { return nil }
+        let n = min(texts.count, 60)
+        var parts: [String] = ["n=\(texts.count)"]
+        parts.append(texts.element(boundBy: 0).label)
+        parts.append(texts.element(boundBy: (n - 1) / 2).label)
+        parts.append(texts.element(boundBy: n - 1).label)
+        return parts.joined(separator: "|")
+    }
+
+    /// 连续无效之后，下一次滑动连手势都不发：省一次白做，也让"别再拖"变成硬信号。
+    private func habitMotionRefusal(_ method: String, cmd: ActionCommand) -> JSONRPCError? {
+        guard Self.habitMotionMethods.contains(method), cmd.force != true else { return nil }
+        guard scrollHabitStrikes >= Self.scrollStrikeLimit else { return nil }
+        iCTRLUITests.logBuffer.append("🛑 \(method) refused: \(scrollHabitStrikes) motions changed nothing")
+        return JSONRPCError(code: -32000, message:
+            "Not done: the previous \(scrollHabitStrikes) \(method) calls left the page identical, so another one would too. " +
+            "Read the page first — elements{\"interactive_only\":true} or page_source{\"visible_only\":true} — and act on a ref " +
+            "(rule R3). If the page really moved but its text did not, pass force:true.", data: nil)
+    }
+
+    /// 动作之后：页面动没动，明说，并把"连续没动"记成账。
+    private func habitAnnotateMotion(method: String, cmd: ActionCommand, before: String,
+                                     result: ([String: JSONValue]?, JSONRPCError?))
+        -> ([String: JSONValue]?, JSONRPCError?) {
+        if result.1 != nil { return result }
+        guard var data = result.0 else { return result }
+        // 惯性滚动还没落地时读签名，会把"动了"读成"没动"：等一小会儿再读。
+        usleep(200_000)
+        guard let after = habitScreenSignature(bundleId: cmd.bundleId) else {
+            data["no_effect"] = .bool(false)
+            return (data, nil)
+        }
+        if after != before {
+            scrollHabitStrikes = 0
+            data["no_effect"] = .bool(false)
+            return (data, nil)
+        }
+        scrollHabitStrikes += 1
+        data["no_effect"] = .bool(true)
+        data["rule"] = .string("R3")
+        let head = "The screen did not change at all after this \(method) (no_effect:true)."
+        let body = " Don't drag again: read the page — elements{\"interactive_only\":true} or page_source{\"visible_only\":true} — " +
+            "and act on a ref. A page that cannot scroll further, a page already at the top, and a gesture that never landed " +
+            "all look exactly like this."
+        if scrollHabitStrikes >= Self.scrollStrikeLimit {
+            data["warning"] = .string(head + " This is \(scrollHabitStrikes) in a row with no change." + body +
+                                    " The next motion will be refused unless force:true.")
+            iCTRLUITests.logBuffer.append("⚠️ \(method) no_effect x\(scrollHabitStrikes)")
+        } else if scrollHabitStrikes >= 2 {
+            data["warning"] = .string(head + " This is \(scrollHabitStrikes) in a row with no change." + body)
+        } else {
+            if case .string(let old)? = data["hint"] {
+                data["hint"] = .string(head + body + " " + old)
+            } else {
+                data["hint"] = .string(head + body)
+            }
+        }
+        return (data, nil)
+    }
+
+    /// 轻量元素清单：只回 ref / type / label / frame。
+    ///
+    /// 存在的唯一理由是让正确做法变便宜：page_source 在长页面上 20k+ 字符，OCR 给不了 ref，
+    /// 于是"读元素树"反而比"截图转字"贵，AI 当然选错。这一条把它反过来：默认只给看得见的
+    /// 可交互项、最多 60 条、1-2k 字符，而且每一项都带能反复用的 ref。
+    private func elements(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        guard let bid = cmd.bundleId ?? resolveForegroundBundleId(), !bid.isEmpty else {
+            return (nil, Self.badRequest("elements needs to know which app to read: the front app could not be " +
+                                        "resolved. Call device_info first and pass bundle_id."))
+        }
+        guard let root = try? XCUIApplication(bundleIdentifier: bid).snapshot() else {
+            return (nil, JSONRPCError(code: -32000, message:
+                "Could not read the view tree of \(bid). The screen may be locked, the app mid-launch, or the tree " +
+                "too large for one snapshot: call status / device_info, then retry once. If it keeps failing, " +
+                "page_source is the fallback reader.",
+                data: nil))
+        }
+
+        let screen = CGRect(x: 0, y: 0, width: pointSize.width, height: pointSize.height)
+        let visibleOnly = cmd.visibleOnly ?? true
+        let interactiveOnly = cmd.interactiveOnly ?? true
+        let cap = max(1, min(cmd.max ?? Self.elementsDefaultMax, Self.elementsHardMax))
+        var items: [JSONValue] = []
+        var truncated = false
+        var visited = 0
+
+        func actionable(_ typeName: String) -> Bool {
+            switch typeName {
+            case "Button", "TextField", "SecureTextField", "TextView", "SearchField", "Switch",
+                 "Slider", "Link", "Cell", "MenuItem", "Tab", "Icon", "SegmentedControl", "PickerWheel":
+                return true
+            default:
+                return false
+            }
+        }
+
+        func walk(_ node: XCUIElementSnapshot, depth: Int) {
+            if items.count >= cap { truncated = true; return }
+            if depth > Self.elementsMaxDepth { return }
+            visited += 1
+            if visited > Self.elementsVisitCap { truncated = true; return }
+
+            let frame = node.frame
+            let typeName = Self.elementTypeName(node.elementType)
+            let label = node.label
+            let ident = node.identifier
+            let shown = label.isEmpty ? ident : label
+            let onScreen = !frame.isEmpty && frame.intersects(screen)
+            let wanted = !shown.isEmpty
+                && (!interactiveOnly || actionable(typeName))
+                && (!visibleOnly || onScreen)
+            if wanted {
+                let match: ElementRef.Match = label.isEmpty ? .identifier(ident) : .exactLabel(label)
+                let ref = makeRef(ElementRef(bundleId: bid, match: match, elementType: nil,
+                                             index: 0, createdAt: nowMonotonic))
+                items.append(.object([
+                    "ref": .string(ref),
+                    "type": .string(typeName),
+                    "label": .string(shown),
+                    "frame": .array([.double(frame.minX), .double(frame.minY),
+                                     .double(frame.width), .double(frame.height)]),
+                ]))
+            }
+            if items.count >= cap { truncated = true; return }
+            for child in node.children {
+                if items.count >= cap { truncated = true; return }
+                walk(child, depth: depth + 1)
+            }
+        }
+
+        walk(root, depth: 0)
+
+        var result: [String: JSONValue] = [
+            "bundle_id": .string(bid),
+            "count": .int(items.count),
+            "items": .array(items),
+            "truncated": .bool(truncated),
+            "coordinate_space": .string("points"),
+            "screen": .object(["width": .double(screen.width), "height": .double(screen.height)]),
+            "hint": .string("One ref per usable node, plus where it is. Tap with tap{\"ref\":\"el_12\"} — a ref "
+                            + "re-resolves the live element, so it survives scrolling. Defaults: visible_only=true, "
+                            + "interactive_only=true, max=60; relax them when what you want is not a control."),
+        ]
+        if truncated {
+            result["truncated_hint"] = .string("Only the first \(items.count) nodes are here (cap \(cap)). Narrow it with " +
+                                               "interactive_only / visible_only, or read one app with bundle_id.")
+        }
+        return (result, nil)
     }
 
     private func swipe(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
@@ -8080,6 +8278,16 @@ class ActionHandler {
     }
 
     private func screenText(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+
+        // 习惯固化（R2）：连续撞墙之后不再白跑一次截图 + OCR。
+        if ocrHabitStrikes >= Self.ocrStrikeLimit, cmd.allowOcr != true, cmd.force != true {
+            iCTRLUITests.logBuffer.append("🛑 screen_text refused: \(ocrHabitStrikes) prior reads had the text in the tree")
+            return (nil, JSONRPCError(code: -32000, message:
+                "Not done: the last \(ocrHabitStrikes) screen_text calls returned text that was already in the " +
+                "accessibility tree, so OCR is the wrong reader on this screen. Use elements{\"interactive_only\":true} " +
+                "or find_element and tap the ref (rule R2). If the tree really is empty here, pass allow_ocr:true", data: nil))
+        }
+        if cmd.allowOcr == true { ocrHabitStrikes = 0 }
         let frame = pointSize
         var image: UIImage?
         let shotStart = nowMonotonic
@@ -8192,6 +8400,47 @@ class ActionHandler {
             "hint": .string(hint),
         ]
         if !overlayText.isEmpty { result["overlay_text"] = .array(overlayText) }
+
+        // 习惯固化（R2）的硬信号：这些字元素树里本来就有，就别再 OCR。
+        // 命中的行直接把 ref 递过去——AI 手里有 ref，就没有理由再截图转字。
+        if let body = coverageBody, !ocrLines.isEmpty {
+            let flat = body.lowercased().filter { !$0.isWhitespace }
+            var hits: [JSONValue] = []
+            var firstRef: String?
+            var locateTries = 0
+            let bid = resolveForegroundBundleId()
+            for line in ocrLines.prefix(8) where hits.count < 3 && locateTries < 4 {
+                locateTries += 1
+                let key = line.lowercased().filter { !$0.isWhitespace }
+                guard key.count >= 2, flat.contains(String(key.prefix(12))) else { continue }
+                guard let (_, match, index) = locateElement(query: line, type: nil, bundleId: bid,
+                                                           matchMode: "exact") else { continue }
+                let ref = makeRef(ElementRef(bundleId: bid, match: match, elementType: nil,
+                                             index: index, createdAt: nowMonotonic))
+                if firstRef == nil { firstRef = ref }
+                hits.append(.object(["text": .string(line), "ref": .string(ref)]))
+            }
+            if let ref = firstRef, !hits.isEmpty {
+                ocrHabitStrikes += 1
+                result["prefer"] = .string("element")
+                result["prefer_ref"] = .string(ref)
+                result["tree_hits"] = .array(hits)
+                result["rule"] = .string("R2")
+                var note = "These words are already in the accessibility tree (first hit ref=\(ref)): use "
+                    + "elements{\"interactive_only\":true} or find_element{element_id:\"...\"} and tap the ref. OCR is "
+                    + "the fallback for text the tree cannot read"
+                if ocrHabitStrikes >= 2 {
+                    note += ". This is \(ocrHabitStrikes) in a row of OCR on text the tree already had"
+                }
+                if ocrHabitStrikes >= Self.ocrStrikeLimit {
+                    note += ". The next screen_text here will be refused unless allow_ocr:true"
+                    iCTRLUITests.logBuffer.append("⚠️ screen_text prefers element: \(ocrHabitStrikes) in a row, ref=\(ref)")
+                }
+                result["warning"] = .string(note + ".")
+            } else {
+                ocrHabitStrikes = 0
+            }
+        }
         // A captcha drawn outside the tree is only in the pixels (its coverage can be near zero).
         let tBlock = nowMonotonic
         flagBlockers(items.compactMap(Self.ocrScreenText), bid: resolveForegroundBundleId(), overlayShown: false, into: &result)

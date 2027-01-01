@@ -62,6 +62,15 @@ struct ActionCommand {
     // (config.get / config.set / flow.run). Everything else uses the typed
     // fields above so a typo surfaces as a typed nil instead of a silent miss.
     var rawParams: [String: JSONValue]?
+    // 习惯固化（AI 红线）用到的开关
+    /// Overrides a guard that would otherwise refuse the call.
+    var force: Bool?
+    /// Explicit opt-in for OCR once the guard has started warning.
+    var allowOcr: Bool?
+    /// elements: interactive nodes only (server default true).
+    var interactiveOnly: Bool?
+    /// elements: cap on returned nodes.
+    var max: Int?
 
     init(method: String, params: [String: JSONValue]?) {
         self.name = method
@@ -118,6 +127,10 @@ struct ActionCommand {
         self.filterLabel = filter?["label"]?.stringValue ?? params?["filter_label"]?.stringValue
         self.filterText = filter?["text"]?.stringValue ?? params?["filter_text"]?.stringValue
         self.includeOverlays = params?["include_overlays"]?.boolValue
+        self.force = params?["force"]?.boolValue
+        self.allowOcr = params?["allow_ocr"]?.boolValue
+        self.interactiveOnly = params?["interactive_only"]?.boolValue
+        self.max = params?["max"]?.intValue
         self.rawParams = params
     }
 }

@@ -60,6 +60,16 @@ struct RPCMethodRegistry {
             returns: "{source: the tree as text, truncated, total_returned, max_children_used, timing:{fetch_ms,render_ms}, coordinate_space:'points', channel:{ax_coverage, recommended:'tree'|'ocr', why} for THIS screen, hint}. Includes visible overlay windows automatically. AUTOMATIC OCR FALLBACK: when the accessibility tree returns NO on-screen content (common on chat lists and feeds), the response also carries ocr_items[] — same keys as find_element, each tagged source:'ocr', tap via tap{x:center_x,y:center_y} — plus ocr_count, ocr_timing and ocr_reason explaining why. viewport_warning / sparse_hint flag a tree that is present but suspect."
         ),
         RPCMethodDef(
+            name: "elements",
+            description: "The cheap way to see what is on screen: one line per usable node carrying only ref, type, label and frame - 1-2k characters instead of page_source's 20k+ on a long page, and with refs, which OCR cannot give. Defaults are tuned for locating something: visible_only true, interactive_only true, max 60. Tap what it names with tap{ref}. Use it before screen_text or screenshot, and instead of scrolling to find out what a page holds.",
+            params: [
+                RPCParamDef(name: "bundle_id", type: "string", required: false, description: "Which app to read (default: the app in front)."),
+                RPCParamDef(name: "visible_only", type: "boolean", required: false, description: "Only nodes whose frame intersects the screen (default true)."),
+                RPCParamDef(name: "interactive_only", type: "boolean", required: false, description: "Only nodes a finger can act on - button, text field, cell, switch, slider, link, tab, menu item (default true)."),
+                RPCParamDef(name: "max", type: "number", required: false, description: "Cap on returned nodes, 1..60 (default 60)."),
+            ],
+            returns: "{count, items:[{ref, type, label, frame:[x,y,width,height]}], truncated, screen:{width,height}, coordinate_space:'points', hint}"),
+        RPCMethodDef(
             name: "screen_text",
             description: "OCR the screen with Vision and return text boxes in the SAME shape find_element uses (x/y/width/height/center_x/center_y/label), so a hit feeds straight into tap{x:center_x,y:center_y}. FALLBACK for one specific failure: a long recycling list whose on-screen rows never reach the accessibility tree — measured on a scrolled WeChat chat list, every page_source variant returned ZERO on-screen rows because the element budget is spent on offscreen ones. Screenshots bypass the accessibility channel entirely, so this still works there. Limits: no `ref` (coordinates go stale on scroll — tap immediately), no identifier, element_type is always 'OCRText' so you cannot tell a button from a label, and it only sees RENDERED TEXT (icon-only buttons and images are invisible). Prefer find_element whenever the tree has the element.",
             params: [

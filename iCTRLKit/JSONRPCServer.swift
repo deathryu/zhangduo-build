@@ -520,6 +520,11 @@ class JSONRPCServer {
                 // "1.0.1 (2)". Distinct from the SDK-style server_version.
                 "app_version": "\(appShort) (\(appBuild))",
                 "client_name": Self.quickCfg(Self.quickNameKey),
+                // The red lines travel with the handshake: an agent that never
+                // opens the manual still sees the version and the one-line
+                // digest before its first action.
+                "rules_version": ManualRules.version,
+                "rules_digest": ManualRules.digest,
             ]
             let data = (try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys])) ?? Data("{}".utf8)
             // Same-origin only: any web page the phone (or a LAN browser)
