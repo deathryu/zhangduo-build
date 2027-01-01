@@ -268,6 +268,7 @@ extension ActionHandler {
         //
         // 1.0.45 是两轮 `waitFor` 轮询把 7.7~8.6 秒花在查询上，人眼看着键盘弹出来又自己收回去。
         iCTRLUITests.logBuffer.append("🔓 unlock stage: keypad")
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
 
         // 一次快照读锁屏页；没有数字键才上滑，最多滑两次。
         // 不再用 keys/buttons/descendants 这类查询：query 返回的是「绑定」，
