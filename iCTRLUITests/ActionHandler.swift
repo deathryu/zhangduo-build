@@ -4166,7 +4166,7 @@ class ActionHandler {
         "unlock_type_deadline_s": ConfigSpec(kind: "double", min: 1, max: 20, fallback: .double(4.6)),
         "unlock_tap_gap_s": ConfigSpec(kind: "double", min: 0.02, max: 0.60, fallback: .double(0.08)),
         "unlock_tap_verify_s": ConfigSpec(kind: "double", min: 0.2, max: 6, fallback: .double(1.2)),
-        "unlock_wait_s": ConfigSpec(kind: "double", min: 0.3, max: 10, fallback: .double(2.5)),
+        "unlock_wait_s": ConfigSpec(kind: "double", min: 0.3, max: 10, fallback: .double(2.5)),        "unlock_keypad_blind": ConfigSpec(kind: "int", min: 0, max: 1, fallback: .int(1)),        "unlock_keypad_left_x": ConfigSpec(kind: "double", min: 0, max: 4000, fallback: .double(99.0)),        "unlock_keypad_col_gap": ConfigSpec(kind: "double", min: 0, max: 1000, fallback: .double(101.7)),        "unlock_keypad_top_y": ConfigSpec(kind: "double", min: 0, max: 6000, fallback: .double(341.0)),        "unlock_keypad_row_gap": ConfigSpec(kind: "double", min: 0, max: 1000, fallback: .double(95.7)),
     ]
 
     private static let configKeyPrefix = "zhangduo.cfg."

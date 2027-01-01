@@ -279,9 +279,13 @@ extension ActionHandler {
         var pad = keypadSnapshot(springboard)
         iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count)")
         var swipes = 0
+        // 盲点模式下「找不到数字元素」是常态（键盘在 secure 上下文里），所以不能再用
+        // 它当重滑条件：重滑会把刚弹出的键盘推走，真机上表现为越滑越远、最后滑到通知中心。
+        let blind = UnlockTuning.keypadBlind != 0
+        let swipeLimit = blind ? Swift.min(UnlockTuning.swipeMax, 1) : UnlockTuning.swipeMax
         // 快照本身也可能慢（SpringBoard 树大），所以上滑两轮之外再压一道时间闸：
         // 累计超过 4 秒就带着诊断返回，绝不让调用方等到超时后才收到结果。
-        while pad.points.isEmpty && swipes < UnlockTuning.swipeMax && Date().timeIntervalSince(startedAt) < UnlockTuning.snapshotGate {
+        while pad.points.isEmpty && swipes < swipeLimit && Date().timeIntervalSince(startedAt) < UnlockTuning.snapshotGate {
             swipeUpOnLockScreen(springboard, attempt: swipes + 1)
             swipes += 1
             trail.append("swipe-up")
@@ -294,7 +298,7 @@ extension ActionHandler {
             pad = keypadSnapshot(springboard)
             iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count)")
         }
-        if pad.points.isEmpty {
+        if !blind && pad.points.isEmpty {
             if !monitor.refreshLockState() {
                 return (reply(true, true, "unlocked",
                     "No keypad was found, but the lock state says the screen is already unlocked: Face ID or a human got there first, so there was nothing to type.",
@@ -325,17 +329,50 @@ extension ActionHandler {
                         "elapsed_ms": .int(Int(usedBeforeTyping * 1000))]), nil)
         }
 
-        // 数字键按屏幕坐标点：快照里拿到的 frame 就是它现在的位置，
-        // 不用再把元素查回来（那也是往返）。
+        // 数字键坐标。
+        //
+        // 盲点模式（默认开）：密码键盘挂在 secure 上下文里，SpringBoard 的快照一个
+        // digit 元素都不暴露，所以不找元素，直接按量好的 3 列 × 4 行网格点。
+        // 坐标全部参数化，换机型只调四个数，不用出包。
+        //
+        // 非盲点：沿用快照里读到的 frame（老路径，留作对照与回退）。
         var keyPoints: [CGPoint] = []
-        for ch in password {
-            guard let p = pad.points[String(ch)] else {
-                return (reply(true, false, "key_missing",
-                    "The keypad has no '\(ch)' key, so this passcode screen is not a plain numeric keypad. Stopped after \(keyPoints.count) keys.",
-                    extra: ["digits_entered": .int(keyPoints.count),
-                            "keys_found": .int(pad.points.count)]), nil)
+        if UnlockTuning.keypadBlind != 0 {
+            let screen = springboard.frame
+            guard screen.width > 0, screen.height > 0 else {
+                return (reply(true, false, "no_screen_frame",
+                    "The SpringBoard frame came back empty, so the blind keypad grid cannot be placed. Nothing was typed.",
+                    extra: ["swipes": .int(swipes)]), nil)
             }
-            keyPoints.append(p)
+            iCTRLUITests.logBuffer.append("🔓 blind keypad screen=\(Int(screen.width))x\(Int(screen.height))"
+                + " left=\(UnlockTuning.keypadLeftX) col=\(UnlockTuning.keypadColGap)"
+                + " top=\(UnlockTuning.keypadTopY) row=\(UnlockTuning.keypadRowGap)")
+            for ch in password {
+                guard ch.isNumber, let digit = Int(String(ch)) else {
+                    // 不回显是哪一个字符：那是密码的一部分。
+                    return (reply(true, false, "unsupported_keyboard",
+                        "The stored password has a non-digit character in it, and the blind keypad only knows 0-9. Nothing was typed.",
+                        extra: ["digits_entered": .int(0)]), nil)
+                }
+                let point = blindKeyPoint(digit, in: screen)
+                guard point.x >= 0, point.y >= 0, point.x <= screen.width, point.y <= screen.height else {
+                    return (reply(true, false, "key_off_screen",
+                        "The blind key for digit \(digit) lands at (\(Int(point.x)), \(Int(point.y))), outside the \(Int(screen.width))×\(Int(screen.height)) screen. Adjust unlock_keypad_left_x / unlock_keypad_top_y / the two gaps. Nothing was typed.",
+                        extra: ["digits_entered": .int(0)]), nil)
+                }
+                keyPoints.append(point)
+            }
+        } else {
+            for ch in password {
+                guard let p = pad.points[String(ch)] else {
+                    // 同样不回显字符。
+                    return (reply(true, false, "key_missing",
+                        "The keypad is missing one of the stored password's keys, so this is not a plain numeric keypad. Stopped after \(keyPoints.count) keys.",
+                        extra: ["digits_entered": .int(keyPoints.count),
+                                "keys_found": .int(pad.points.count)]), nil)
+                }
+                keyPoints.append(p)
+            }
         }
         var tapped = 0
         var keyMode = "sequence"
@@ -474,6 +511,29 @@ extension ActionHandler {
         case 2: return .fast
         default: return .slow
         }
+    }
+
+    /// 数字键的盲点坐标（屏幕点，左上原点）。
+    ///
+    /// 3 列 × 4 行：1~9 行优先排，0 在第 4 行中间。列距与行距各取一个统一值就够——
+    /// 真机量过：列 99.0 / 200.7 / 302.3（间距 101.7），行 341.0 / 436.7 / 538 / 628.0
+    /// （间距 95.7，341 + 3×95.7 = 628.1，与实测 0 键对得上）。
+    private func blindKeyPoint(_ digit: Int, in screen: CGRect) -> CGPoint {
+        let row: Int
+        let col: Int
+        if digit == 0 {
+            row = 3
+            col = 1
+        } else if digit >= 1 && digit <= 9 {
+            row = (digit - 1) / 3
+            col = (digit - 1) % 3
+        } else {
+            row = 3
+            col = 1
+        }
+        let x = UnlockTuning.keypadLeftX + Double(col) * UnlockTuning.keypadColGap
+        let y = UnlockTuning.keypadTopY + Double(row) * UnlockTuning.keypadRowGap
+        return CGPoint(x: x, y: y)
     }
 
     /// 一次快照把锁屏页读成：数字键的屏幕坐标、节点数、屏上有字元素的摘要。

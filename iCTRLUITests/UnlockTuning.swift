@@ -39,6 +39,25 @@ enum UnlockTuning {
     /// 最多滑几次。
     static var swipeMax: Int { i("unlock_swipe_max", 3, 0, 5) }
 
+    // MARK: - 盲点键盘
+
+    /// 1 = 不读元素树，按下面的网格直接点；0 = 老的「先找数字元素」路径。
+    ///
+    /// 为什么要有这条：2027-01-01 真机实测，密码键盘在 secure 上下文里，
+    /// SpringBoard 的快照一个 digit 元素都不暴露——树里有 179 / 213 / 213 / 347 个
+    /// 节点，`screen_digest` 全是锁屏页或通知中心，从来没有数字 label。
+    /// 可是截图能截到键盘、人眼也看得到。所以「找不到键盘」不是命名问题，
+    /// 是它压根不在可读树里；继续调手势或加命名前缀都是白费。
+    static var keypadBlind: Int { i("unlock_keypad_blind", 1, 0, 1) }
+    /// 第 1 列（1/4/7）圆心的 x，屏幕点、左上原点。
+    static var keypadLeftX: Double { d("unlock_keypad_left_x", 99.0, 0, 4000) }
+    /// 列间距，三列等距。
+    static var keypadColGap: Double { d("unlock_keypad_col_gap", 101.7, 0, 1000) }
+    /// 第 1 行（1/2/3）圆心的 y。
+    static var keypadTopY: Double { d("unlock_keypad_top_y", 341.0, 0, 6000) }
+    /// 行间距，四行等距：341 + 3×95.7 = 628.1，与实测 0 键的 628.0 对得上。
+    static var keypadRowGap: Double { d("unlock_keypad_row_gap", 95.7, 0, 1000) }
+
     // MARK: - 唤醒与时间预算
 
     /// 按电源键点亮后等多久再上滑。
@@ -86,6 +105,7 @@ enum UnlockTuning {
         return "from=(\(r2(swipeFromX)),\(r2(swipeFromY))) to=(\(r2(swipeToX)),\(r2(swipeToY)))"
             + " hold=\(r2(swipeHold)) end=\(r2(swipeHoldEnd)) v=\(names[vi])"
             + " lift=\(r2(swipeRetryLift)) gap=\(r2(swipeGap)) max=\(swipeMax)"
+            + " blind=\(keypadBlind) grid=\(r2(keypadLeftX))/\(r2(keypadColGap))/\(r2(keypadTopY))/\(r2(keypadRowGap))"
     }
 
     private static func r2(_ v: Double) -> String {
