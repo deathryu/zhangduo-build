@@ -1718,6 +1718,22 @@ class ActionHandler {
             return unlock()
         case "is_locked":
             return isLocked()
+        case "set_unlock_password":
+
+            return setUnlockPassword(cmd)
+
+        case "clear_unlock_password":
+
+            return clearUnlockPassword()
+
+        case "unlock_now":
+
+            return unlockNow(cmd)
+
+        case "unlock_status":
+
+            return unlockStatus()
+
         case "logs", "recent_logs":
             // An RPC, not just the GET /logs byte stream. The timeout messages
             // tell a caller to "check the logs to see whether the action
@@ -1839,6 +1855,10 @@ class ActionHandler {
             return scriptRun(cmd)
         case "script.stats", "script_stats":
             return scriptStats(cmd)
+        case "script.schema", "script_schema":
+
+            return scriptSchema(cmd)
+
         default:
             return (nil, Self.unknownMethodError(method))
         }
@@ -1866,7 +1886,13 @@ class ActionHandler {
         "chat_messages", "chat_transcript", "wait_change", "wait_for_change",
         "script.list", "script_list", "script.save", "script_save",
         "script.delete", "script_delete", "script.reload", "script_reload",
+        "script.schema", "script_schema",
+
         "script.run", "script_run", "script.stats", "script_stats",
+        "set_unlock_password", "unlock_now",
+
+        "unlock_status", "clear_unlock_password",
+
         "scroll_until_stable", "scroll_until",
     ]
 

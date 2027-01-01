@@ -1,0 +1,370 @@
+import Foundation
+import UIKit
+import Security
+import XCTest
+
+// MARK: - 锁屏密码保管
+
+/// 锁屏密码的唯一存放点。
+///
+/// 红线（任何后续改动都不能破）：
+/// 1. 密码不进日志、不进 config、不进 page_source / elements、不进错误消息。
+/// 2. Keychain 一份 + 内存一份，只在本 Runner 进程内使用，不落盘明文、不外传。
+/// 3. 连续失败 2 次即停手，只有重设密码才清零——多试几次的风险是被系统
+///    判安全锁定，甚至按设备设置抹掉数据，这个代价远大于「自动解锁失败」。
+///
+/// 可访问性必须是 AfterFirstUnlockThisDeviceOnly：解锁动作发生时屏幕是锁着的，
+/// WhenUnlocked 在锁屏状态下读不到，等于这个功能永远失败。代价是锁屏时也能读，
+/// 所以只存本机、不参与 iCloud 备份。
+final class UnlockVault {
+
+    static let shared = UnlockVault()
+
+    /// 连续失败到这个次数就停手。
+    static let maxFailures = 2
+    /// 只接受数字：锁屏键盘是数字键盘，带字母的密码存得住却打不回去。
+    static let minLength = 4
+    static let maxLength = 12
+
+    private let service = "com.deathryu.zhangduo.auth"
+    private let account = "unlock.password"
+
+    private var memoryCopy: String?
+    private(set) var failures = 0
+    /// "keychain" / "memory" / "none"
+    private(set) var backend = "none"
+    /// 最近一次 Keychain 原始状态码，排障用（不含密码）。
+    private(set) var lastKeychainStatus: Int32 = 0
+
+    private init() {}
+
+    enum StoreResult {
+        case ok(backend: String)
+        case rejected(String)
+    }
+
+    private func baseQuery() -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    /// 存一次。校验不过就拒，不做截断、不做猜测。
+    func store(_ password: String) -> StoreResult {
+        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= Self.minLength, trimmed.count <= Self.maxLength else {
+            return .rejected("password must be \(Self.minLength) to \(Self.maxLength) characters")
+        }
+        guard trimmed.allSatisfy({ $0.isNumber }) else {
+            return .rejected("only digits are supported — the lock-screen keypad is numeric, so a password with letters would be stored but could never be typed back")
+        }
+        memoryCopy = trimmed
+        failures = 0
+        SecItemDelete(baseQuery() as CFDictionary)
+        var q = baseQuery()
+        q[kSecValueData as String] = Data(trimmed.utf8)
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(q as CFDictionary, nil)
+        lastKeychainStatus = status
+        if status == errSecSuccess {
+            backend = "keychain"
+            return .ok(backend: "keychain")
+        }
+        // 典型失败 -34018 errSecMissingEntitlement：Runner 的 entitlements 里没有
+        // keychain-access-groups。这时退回内存——本进程内可用，Runner 重启后失效。
+        // 如实回报 backend，不假装存上了。
+        backend = "memory"
+        return .ok(backend: "memory")
+    }
+
+    /// Keychain 里是否存在条目（不问内容）。只有它会区分
+    /// 「没存过密码」和「存了但重启后还没首次解锁、Keychain 仍封着」。
+    func hasStoredItem() -> Bool {
+        var q = baseQuery()
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        return SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// 读回密码。内存优先——进程内已经用过就不必再问 Keychain。
+    func password() -> String? {
+        if let m = memoryCopy { return m }
+        var q = baseQuery()
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        lastKeychainStatus = status
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let s = String(data: data, encoding: .utf8) else { return nil }
+        memoryCopy = s
+        backend = "keychain"
+        return s
+    }
+
+    var hasPassword: Bool { password() != nil }
+
+    @discardableResult
+    func clear() -> Bool {
+        let had = password() != nil
+        memoryCopy = nil
+        SecItemDelete(baseQuery() as CFDictionary)
+        backend = "none"
+        failures = 0
+        return had
+    }
+
+    var lockedOut: Bool { failures >= Self.maxFailures }
+
+    var remainingAttempts: Int { max(0, Self.maxFailures - failures) }
+
+    @discardableResult
+    func noteFailure() -> Int {
+        failures += 1
+        return failures
+    }
+
+    func resetFailures() {
+        failures = 0
+    }
+
+    func status(locked: Bool) -> [String: JSONValue] {
+        [
+            "has_password": .bool(hasPassword),
+            "backend": .string(backend),
+            "is_locked": .bool(locked),
+            "failures": .int(failures),
+            "remaining_attempts": .int(remainingAttempts),
+            "locked_out": .bool(lockedOut),
+            "keychain_status": .int(Int(lastKeychainStatus)),
+            "supports": .string("numeric passcode, \(Self.minLength)-\(Self.maxLength) digits, lock-screen keypad only"),
+            "never_supported": .array([
+                .string("Face ID / Touch ID — this types the passcode, it does not stand in for biometrics"),
+                .string("alphanumeric passcodes — the numbers-only keypad is what gets tapped"),
+                .string("the first unlock after a reboot — iOS keeps the keychain sealed until one manual unlock"),
+            ]),
+            "note": .string("The password itself is never returned, logged or written to config; it only ever leaves this process as key taps. The failure count resets on a successful unlock or on set_unlock_password."),
+        ]
+    }
+}
+
+// MARK: - 自动解锁 RPC
+
+extension ActionHandler {
+
+    /// set_unlock_password —— 存一次密码。密码只进 Keychain 与内存，不回显。
+    func setUnlockPassword(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let raw = cmd.rawParams?["password"]?.stringValue ?? cmd.text ?? ""
+        guard !raw.isEmpty else {
+            return (nil, JSONRPCError(code: -32602, message:
+                "set_unlock_password needs password: the lock-screen passcode, digits only.", data: nil))
+        }
+        switch UnlockVault.shared.store(raw) {
+        case .rejected(let why):
+            return (nil, JSONRPCError(code: -32602, message: "set_unlock_password: \(why).", data: nil))
+        case .ok(let backend):
+            iCTRLUITests.logBuffer.append("🔐 set_unlock_password stored (\(raw.count) digits, backend=\(backend))")
+            var out: [String: JSONValue] = [
+                "stored": .bool(true),
+                "backend": .string(backend),
+                "length": .int(raw.count),
+                "failures_reset": .bool(true),
+                "keychain_status": .int(Int(UnlockVault.shared.lastKeychainStatus)),
+            ]
+            out["note"] = .string(backend == "keychain"
+                ? "Kept in the runner keychain (this device only) plus memory. unlock_now can read it while the screen is locked — that is the whole point of the accessibility class it uses."
+                : "The runner keychain refused the write, so it lives in memory only: unlock_now works until the runner process restarts, then set it again. unlock_status reports the same backend value.")
+            return (out, nil)
+        }
+    }
+
+    /// clear_unlock_password —— 删掉密码，顺带清零失败计数。
+    func clearUnlockPassword() -> ([String: JSONValue]?, JSONRPCError?) {
+        let had = UnlockVault.shared.clear()
+        if had { iCTRLUITests.logBuffer.append("🔓 clear_unlock_password") }
+        return ([
+            "cleared": .bool(true),
+            "had_password": .bool(had),
+            "note": .string(had
+                ? "Forgotten — unlock_now now answers no_password. Nothing else on the device changed."
+                : "There was nothing stored, so this was a no-op."),
+        ], nil)
+    }
+
+    /// unlock_status —— 只读：存没存、锁没锁、还剩几次。
+    func unlockStatus() -> ([String: JSONValue]?, JSONRPCError?) {
+        return (UnlockVault.shared.status(locked: LockStateMonitor.shared().isLocked), nil)
+    }
+
+    /// unlock_now —— 唤醒 → 上滑 → 输密码 → 确认锁屏解除。
+    ///
+    /// 每一步都可能失败，所以返回体一定带 attempted / succeeded / reason，
+    /// 不做「看起来成功」的乐观返回。trail 里只有动作名与计数，没有密码、
+    /// 也没有输入的数字序列。
+    func unlockNow(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let vault = UnlockVault.shared
+        let monitor = LockStateMonitor.shared()
+        let startedAt = Date()
+        var trail: [String] = []
+
+        func elapsedMs() -> Int { Int(Date().timeIntervalSince(startedAt) * 1000) }
+
+        func reply(_ attempted: Bool, _ succeeded: Bool, _ reason: String, _ detail: String,
+                   extra: [String: JSONValue] = [:]) -> [String: JSONValue] {
+            var out = vault.status(locked: monitor.isLocked)
+            out["attempted"] = .bool(attempted)
+            out["succeeded"] = .bool(succeeded)
+            out["reason"] = .string(reason)
+            out["detail"] = .string(detail)
+            out["elapsed_ms"] = .int(elapsedMs())
+            out["trail"] = .array(trail.map { .string($0) })
+            for (k, v) in extra { out[k] = v }
+            return out
+        }
+
+        if vault.lockedOut {
+            return (reply(false, false, "locked_out",
+                "Stopped after \(UnlockVault.maxFailures) consecutive wrong passwords, on purpose: more guessing risks a security lockout, or erasing the device on a device set that way. Call set_unlock_password again to re-arm.",
+                extra: ["recovery": .string("set_unlock_password")]), nil)
+        }
+
+        guard let password = vault.password() else {
+            let sealed = vault.hasStoredItem()
+            return (reply(false, false, sealed ? "keychain_locked_until_first_unlock" : "no_password",
+                sealed
+                    ? "A password is stored, but the keychain is still sealed: after a reboot iOS releases keychain items only after one manual unlock. Unlock the device by hand once, then this works again."
+                    : "No password stored yet — call set_unlock_password first.",
+                extra: ["recovery": .string(sealed ? "unlock the device once by hand" : "set_unlock_password")]), nil)
+        }
+
+        if !monitor.isLocked {
+            return (reply(false, true, "already_unlocked",
+                "The screen was not locked, so nothing was typed."), nil)
+        }
+
+        // 1) 点亮屏幕。电源键是toggle——已经亮着再按会熄屏，所以先量亮度。
+        if let luma = averageLuma(), luma < 0.06 {
+            monitor.wakeScreen()
+            trail.append("woke-screen")
+            Thread.sleep(forTimeInterval: 0.45)
+        }
+
+        // 2) 上滑到密码键盘。第一次上滑经常只是滑走一条通知，所以给两次机会。
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        var keys = passcodeKeys(springboard)
+        var swipes = 0
+        while keys.isEmpty && swipes < 2 {
+            swipeUpOnLockScreen(springboard)
+            swipes += 1
+            trail.append("swipe-up")
+            _ = waitFor(1.0) { !self.passcodeKeys(springboard).isEmpty }
+            keys = passcodeKeys(springboard)
+        }
+        if keys.isEmpty {
+            return (reply(true, false, "no_keypad",
+                "The lock screen never showed a numeric keypad: either the swipe did not reach it or this passcode screen is not the plain numeric one. Nothing was typed.",
+                extra: ["swipes": .int(swipes)]), nil)
+        }
+
+        // 3) 按键。密码只在内存里过一遍，不进 trail、不进日志。
+        var tapped = 0
+        for ch in password {
+            guard let key = keys[String(ch)] else {
+                return (reply(true, false, "key_missing",
+                    "The keypad has no '\(ch)' key, so this passcode screen is not a plain numeric keypad. Stopped after \(tapped) keys.",
+                    extra: ["digits_entered": .int(tapped)]), nil)
+            }
+            key.tap()
+            tapped += 1
+            Thread.sleep(forTimeInterval: 0.12)
+        }
+        trail.append("tapped")
+
+        // 4) 等锁屏解除。iOS 在最后一位就自动提交，这里只是等结果。
+        let unlocked = waitFor(4.0) { !monitor.isLocked }
+        if unlocked {
+            vault.resetFailures()
+            trail.append("unlocked")
+            let foreground = ForegroundApp.currentBundleID() ?? "unknown"
+            return (reply(true, true, "unlocked",
+                "Unlocked; the foreground app is \(foreground).",
+                extra: ["foreground": .string(foreground)]), nil)
+        }
+
+        let failures = vault.noteFailure()
+        iCTRLUITests.logBuffer.append("🔒 unlock_now failed (\(failures)/\(UnlockVault.maxFailures))")
+        return (reply(true, false, "wrong_password",
+            "Typed \(tapped) digits and the screen stayed locked. That is \(failures) of \(UnlockVault.maxFailures) allowed failures; the count resets on a successful unlock or on set_unlock_password.",
+            extra: ["digits_entered": .int(tapped)]), nil)
+    }
+
+    // MARK: 自动解锁的零件
+
+    /// 屏幕平均亮度（0~1）。只用来看「是不是黑着」，不参与任何精确判定。
+    /// XCUIScreen 不能在后台线程读，所以走主队列。
+    private func averageLuma() -> Double? {
+        let shot = runOnMain { XCUIScreen.main.screenshot() }
+        guard let cg = shot.image.cgImage else { return nil }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let drawn: Bool = pixel.withUnsafeMutableBytes { buf -> Bool in
+            guard let base = buf.baseAddress,
+                  let ctx = CGContext(data: base, width: 1, height: 1,
+                                      bitsPerComponent: 8, bytesPerRow: 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard drawn else { return nil }
+        return (0.2126 * Double(pixel[0]) + 0.7152 * Double(pixel[1]) + 0.0722 * Double(pixel[2])) / 255.0
+    }
+
+    private func runOnMain<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread { return body() }
+        return DispatchQueue.main.sync(execute: body)
+    }
+
+    /// 锁屏界面从底部往上滑。用 SpringBoard 的归一化坐标，不依赖任何 App 的 viewport。
+    private func swipeUpOnLockScreen(_ springboard: XCUIApplication) {
+        let start = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
+        let end = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        start.press(forDuration: 0.05, thenDragTo: end)
+    }
+
+    /// 密码键盘的数字键，按 label 收成 [数字: 元素]。
+    ///
+    /// 先让系统按 label 过滤（快、且不把整棵树拉回来）；一条都没命中才退回全量
+    /// 遍历，兜住「label 里带字母」的老式键盘（那一轮由调用方的 key_missing 收场，
+    /// 不会瞎点）。
+    private func passcodeKeys(_ springboard: XCUIApplication) -> [String: XCUIElement] {
+        let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        var map: [String: XCUIElement] = [:]
+        let predicate = NSPredicate(format: "label IN %@", digits)
+        for button in springboard.buttons.matching(predicate).allElementsBoundByIndex {
+            let label = button.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if map[label] == nil { map[label] = button }
+        }
+        if !map.isEmpty { return map }
+        for button in springboard.buttons.allElementsBoundByIndex {
+            let label = button.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard label.count == 1, let ch = label.first, ch.isNumber else { continue }
+            let key = String(ch)
+            if map[key] == nil { map[key] = button }
+        }
+        return map
+    }
+
+    /// 轮询到条件成立或超时。返回最终判定，不是「等到超时就算成功」。
+    private func waitFor(_ seconds: TimeInterval, until predicate: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if predicate() { return true }
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+        return predicate()
+    }
+}

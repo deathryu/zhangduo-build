@@ -220,6 +220,32 @@ struct RPCMethodRegistry {
             returns: "Lock state boolean"
         ),
         RPCMethodDef(
+            name: "set_unlock_password",
+            description: "Store the passcode the runner may type when the device is locked. Numeric passcodes only (4 to 12 digits); a device with an alphanumeric passcode reports unsupported_keyboard on unlock_now instead of guessing. The passcode goes to the Keychain (service com.deathryu.zhangduo.auth, accessible after first unlock, this device only) with one copy in memory for the session; it never appears in logs, config, page_source, elements or error messages, and this method does not echo it back. Two failed unlocks stop further attempts until clear_unlock_password or a manual unlock — the point is to top up an unattended run, not to grind through a wrong passcode and trip the device own lockout.",
+            params: [
+                RPCParamDef(name: "password", type: "string", required: true, description: "4 to 12 digits; also accepted as text"),
+            ],
+            returns: "{stored, backend:keychain|memory, digits, note}"
+        ),
+        RPCMethodDef(
+            name: "clear_unlock_password",
+            description: "Forget the stored passcode: wipes the Keychain item, the in-memory copy and the failure counter. Call this when a device is handed over or the passcode changes.",
+            params: [],
+            returns: "{cleared, backend, note}"
+        ),
+        RPCMethodDef(
+            name: "unlock_status",
+            description: "Read-only: is a passcode stored, how many attempts are left, is the runner locked out, and what did the last attempt do. Never returns the passcode itself.",
+            params: [],
+            returns: "{stored, backend, locked, supports, remaining_attempts, locked_out, last_attempt?, note}"
+        ),
+        RPCMethodDef(
+            name: "unlock_now",
+            description: "Unlock a locked device with the stored passcode: wake the screen if it is dark, swipe up, find the passcode keys, tap each digit, then confirm the lock state went away. attempted and succeeded are always both present, so a caller can tell never started from tried and the passcode did not take. Needs set_unlock_password first; with nothing stored it returns attempted:false and a reason. Face ID and Touch ID are never bypassed, and the first unlock after a reboot cannot be automated (iOS keeps the Keychain sealed until then) — that returns a hint instead of trying.",
+            params: [],
+            returns: "{attempted, succeeded, reason, locked, detail, elapsed_ms, trail[]}"
+        ),
+        RPCMethodDef(
             name: "list_apps",
             description: "List installed apps with their bundle_id and name. The system enumeration is a private API that newer iOS refuses; when it does, this returns source:'opened_history' instead — apps previously opened successfully through Zhangduo on THIS device, most recent first (every entry is installed, but the list is incomplete). An empty list never means 'not installed'. Prefer resolve_app to get a bundle_id from an app name. Pass text to filter by name or bundle substring (case-insensitive). By default only user apps are returned; pass element_type:\"all\" to include system apps.",
             params: [
@@ -382,8 +408,10 @@ struct RPCMethodRegistry {
             params: [
                 RPCParamDef(name: "name", type: "string", required: true, description: "A-Za-z0-9._-, 1 to 64 chars; becomes <name>.js in the sandbox"),
                 RPCParamDef(name: "code", type: "string", required: true, description: "the whole script text, max 128KB"),
+                RPCParamDef(name: "input_schema", type: "object", required: false, description: "JSON Schema object (or JSON text) for the script arguments: declared defaults are filled in, missing required params and wrong types are refused before the script starts"),
+                RPCParamDef(name: "output_schema", type: "object", required: false, description: "optional JSON Schema object describing what run() returns; documentation only, not enforced"),
             ],
-            returns: "{saved, name, version?, bytes, sha256, path, note}"
+            returns: "{saved, name, version?, bytes, sha256, path, schema_saved?, input_params?, output_required?, note}"
         ),
         RPCMethodDef(
             name: "script.delete",
@@ -398,6 +426,14 @@ struct RPCMethodRegistry {
             description: "Reset the script run counter. Alias: script_reload. Every script.run already builds a fresh JS context, so a saved script is live immediately — this is a no-op kept for callers that want an explicit handoff point.",
             params: [],
             returns: "{reloaded, runs_since_reload, local_count, bundled_count, note}"
+        ),
+        RPCMethodDef(
+            name: "script.schema",
+            description: "The argument contract of one script: input_schema, the params it declares, which of them are required, an args_example that can be passed straight to script.run, and the output declaration. enforced:true means script.run validates args against this schema before the script starts — a wrong argument is refused with the field that is wrong, instead of reaching the script and failing somewhere less obvious. A script may declare its contract in its header (// @input / // @output) or through script.save; a sidecar written by script.save wins, so a bundled script contract can be replaced without shipping a new build.",
+            params: [
+                RPCParamDef(name: "name", type: "string", required: true, description: "saved or bundled script name"),
+            ],
+            returns: "{name, source, version?, intent?, routes[], requires[], input_schema?, input_params[], input_required[], args_example?, output_schema?, output_required[], enforced, note}"
         ),
         RPCMethodDef(
             name: "script.run",

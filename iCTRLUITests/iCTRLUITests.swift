@@ -2606,6 +2606,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // 6s 只够打开设置首页，所以这一条单独给 30s。
         if method == "set_autolock" { return 30 }
 
+        // 自动解锁要唤醒屏幕、上滑、逐位点数字、再等 4 秒确认解锁成功，最坏能到十几秒。
+        // 6s 会在流程中间掐断 RPC，连 attempted/succeeded 都来不及返回，调用方只看到超时。
+        if method == "unlock_now" { return 40 }
+
         return extendedTimeoutMethods.contains(method) ? extendedRpcTimeout : rpcTimeout
 
     }

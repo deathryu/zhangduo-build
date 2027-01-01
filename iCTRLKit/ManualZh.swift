@@ -130,6 +130,10 @@ enum ManualZh {
         "lock": Entry("锁屏。", "操作与输入"),
         "unlock": Entry("解锁（需要设备无密码或已在可信状态）。", "操作与输入"),
         "is_locked": Entry("查是否锁屏。", "操作与输入"),
+        "set_unlock_password": Entry("存设备解锁密码（4–12 位数字，Keychain 一份、内存一份）。密码不回显、不进日志与 elements。", "操作与输入"),
+        "clear_unlock_password": Entry("忘掉解锁密码：Keychain、内存、失败计数一起清。", "操作与输入"),
+        "unlock_status": Entry("只读：存没存密码、上次结果、还能试几次。", "操作与输入"),
+        "unlock_now": Entry("用存好的密码解锁：亮屏 → 上滑 → 点数字 → 确认解锁。必返 attempted / succeeded / reason；连续失败 2 次即停；Face ID 与指纹不绕；重启后首次解锁不尝试。", "操作与输入"),
 
         // ── 应用 ─────────────────────────────────────────────────────
         "list_apps": Entry("列出已安装应用（bundle id + 显示名）。", "应用"),
@@ -167,6 +171,7 @@ enum ManualZh {
             "脚本"),
         "script.delete": Entry("删除本地脚本。", "脚本"),
         "script.reload": Entry("重载内置脚本。", "脚本"),
+        "script.schema": Entry("一个脚本的参数契约：input_schema、必填项、可直接拿去调的示例参数、输出声明。enforced=true 表示 script.run 会在脚本启动前按它校验。", "脚本"),
         "script.run": Entry(
             "跑脚本：可带 route（fast / ai）与 params；脚本一次只能请求一次参数。",
             "脚本",

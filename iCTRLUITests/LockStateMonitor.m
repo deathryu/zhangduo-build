@@ -82,6 +82,12 @@
     return NO;
 }
 
+- (void)wakeScreen {
+    // pressLockButton 是 XCUIDevice 的私有选择器，公开 API 里没有 lock 键。
+    // 屏幕亮着时它是「熄屏」，所以只有确认黑屏才调得到这里。
+    [[XCUIDevice sharedDevice] pressLockButton];
+}
+
 - (void)dealloc {
     notify_cancel(_notifyToken);
 }

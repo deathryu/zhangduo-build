@@ -1,3 +1,35 @@
+## 1.0.42（43）
+
+**这一版四件事：让 Runner 自己会解锁、让脚本自己会声明参数、把 set_autolock 的主线程报错修掉、让 elements 在大页面上不再等满 6 秒。**
+
+### 新：自动解锁（Runner 内做，不依赖其它 App）
+四个方法，密码只存 Keychain（独立 service）与内存各一份：
+
+- `set_unlock_password {"password":"123456"}`：收 4 到 12 位数字；只回 `{stored, backend, digits}`。密码本身不回显，不出现于日志 / config / page_source / elements / 错误消息。
+- `unlock_status`：只读——存没存、还能试几次、是否已锁死、上次结果。
+- `unlock_now`：亮度低于阈值才按电源键点亮（亮屏时按会熄屏，所以先判亮度）→ 上滑找密码键盘 → 逐位点数字 → 等 4 秒确认锁屏消失。**必返 `attempted` / `succeeded` / `reason`**，「没开始」和「试了但没进去」能分清。
+- `clear_unlock_password`：Keychain、内存、失败计数一起清。
+
+红线照旧：连续失败 2 次即停（不把设备自己的锁定次数耗光）；Face ID / Touch ID 不绕；重启后首次解锁不尝试，返回提示而不是撞墙；字母数字混合密码返回 `unsupported_keyboard` 而不是乱点。`unlock_now` 单独给 40 秒 RPC 预算——亮屏加最多两次上滑、最多 12 位、再等 4 秒确认，6 秒会在流程中间把 RPC 掐断。
+
+### 新：action 模型（脚本能声明参数，声明了就在执行前被校验）
+- `script.save` 多了 `input_schema` / `output_schema`（JSON 对象或 JSON 文本），落在 `<name>.schema.json` 侧车；脚本正文保持纯 JS，改契约不用重写脚本。
+- `script.schema {"name":"..."}`：一次拿到 `input_schema`、`input_params`、`input_required`、**能直接拿去跑的 `args_example`**、`output_schema` 与 `enforced`。
+- `script.run` 在脚本启动前按契约校验：缺必填项、类型不对、enum 不匹配、超出范围直接拒（-32602，点名哪个字段），声明的 `default` 自动填上并回显 `defaults_applied`。**没声明 schema 的脚本行为完全不变。**
+- `budget_ms` 是 `timeout_ms` 的同义词，两者都给取更紧的那个；脚本里可用 `zd.emit(v)` 攒中间结果（返回 `events[]`）、`zd.remaining_ms()` 看剩余预算、`zd.cancelled()` 判断是否已到点。
+- `script.list` 每行带 `input_params` / `input_required`；`script.schema` 进脚本黑名单，脚本不能自己调自己。
+
+校验器只支持 JSON Schema 的一个子集（object / properties / required / type / enum / default / minimum / maximum / minLength / maxLength），不认的键当没写。校验器自己变成第二个 bug 来源时，「参数不靠猜」省下的时间会被它的误报全吃回去。
+
+### 修：`set_autolock` 不再报主线程错
+跨 App 那四步原先在错误的队列上跑，返回主线程错误；已挪回主线程执行，并单独给 30 秒预算。
+
+### 修：`elements` 长页面不再等满 6 秒
+页面很长时 `elements` 会走整树快照并撞 6 秒超时；现在走快路径，长页面也能在预算内返回。
+
+### 撤销：空闲自动退出
+`idle_exit_s` 整块拆除，Runner 常驻、手动退。本版不含任何空闲自动退出逻辑。
+
 # 更新记录
 
 ## 1.0.41（42）

@@ -22,7 +22,7 @@ enum ZhangduoScriptStore {
     static let denied: Set<String> = [
         "script.run", "script_run", "script.list", "script_list",
         "script.save", "script_save", "script.delete", "script_delete",
-        "script.reload", "script_reload",
+        "script.reload", "script_reload", "script.schema", "script_schema",
         "config", "config.set", "config_set",
     ]
 
@@ -297,6 +297,47 @@ enum ZhangduoScriptStore {
     }
 
     /// 只认脚本头部的 // @version x.y.z，不做复杂解析。
+    // MARK: - 参数契约（action 模型的落点）
+
+    /// 契约侧车：<name>.schema.json。脚本正文保持纯 JS，契约单独一份文件——
+    /// 改契约不用重写脚本，也不会和代码搅在一起。按 name 拼路径而不是从
+    /// .js 路径去扩展名：name 允许带点，去掉"扩展名"会把 a.b 变成 a。
+    static func schemaPath(_ name: String) -> URL {
+        directory.appendingPathComponent(name + ".schema.json")
+    }
+
+    /// 读侧车。返回 (input 原文, output 原文)，没有就是 (nil, nil)。
+    static func storedSchema(_ name: String) -> (input: String?, output: String?) {
+        guard let data = try? Data(contentsOf: schemaPath(name)),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return (nil, nil) }
+        return (obj["input"] as? String, obj["output"] as? String)
+    }
+
+    /// 写侧车；两个都给 nil 就把文件删掉，不留空壳。
+    @discardableResult
+    static func storeSchema(_ name: String, input: String?, output: String?) -> Bool {
+        guard input != nil || output != nil else {
+            try? FileManager.default.removeItem(at: schemaPath(name))
+            return true
+        }
+        var obj: [String: Any] = [:]
+        if let i = input { obj["input"] = i }
+        if let o = output { obj["output"] = o }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else {
+            return false
+        }
+        return (try? data.write(to: schemaPath(name), options: .atomic)) != nil
+    }
+
+    /// 一个脚本的契约：侧车优先，其次头注释。侧车能盖住内置脚本的声明，
+    /// 所以内置脚本也能被改契约而不必改包。
+    static func schemaBundle(name: String, code: String) -> (input: String?, output: String?) {
+        let m = meta(code)
+        let stored = storedSchema(name)
+        return (stored.input ?? m.inputSchema, stored.output ?? m.outputSchema)
+    }
+
     static func version(_ code: String) -> String? {
         for line in code.split(separator: "\n").prefix(8) {
             let s = String(line)
@@ -318,6 +359,11 @@ enum ZhangduoScriptStore {
         var routes: [String] = []
         var fast: String?
         var requires: [String] = []
+        /// 头注释 // @input {...} 声明的参数契约。存原始 JSON 文本，不解析成对象——
+        /// 返回给调用方时一字不改，免得二次序列化把顺序和数字格式搞走样。
+        var inputSchema: String?
+        /// 头注释 // @output {...}。
+        var outputSchema: String?
     }
 
     static func meta(_ code: String) -> Meta {
@@ -341,6 +387,8 @@ enum ZhangduoScriptStore {
                 m.requires = value.split(separator: ",")
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .filter { !$0.isEmpty }
+            case "input": m.inputSchema = value.isEmpty ? nil : value
+            case "output": m.outputSchema = value.isEmpty ? nil : value
             default: break
             }
         }
@@ -477,6 +525,12 @@ extension ActionHandler {
             row["routes"] = .array((meta.routes.isEmpty ? ["default"] : meta.routes).map { .string($0) })
             if !meta.requires.isEmpty { row["requires"] = .array(meta.requires.map { .string($0) }) }
             if let note = meta.fast { row["fast_note"] = .string(note) }
+            let bundle = ZhangduoScriptStore.schemaBundle(name: name, code: code)
+            if let parsed = ScriptSchemaCheck.parse(bundle.input) {
+                row["input_params"] = .array(ScriptSchemaCheck.propertyNames(parsed).map { .string($0) })
+                row["input_required"] = .array(ScriptSchemaCheck.requiredNames(parsed).map { .string($0) })
+            }
+            if bundle.output != nil { row["has_output_schema"] = .bool(true) }
             rows.append(.object(row))
         }
         for name in ZhangduoScriptStore.builtin.keys.sorted() {
@@ -493,6 +547,12 @@ extension ActionHandler {
             row["routes"] = .array((meta.routes.isEmpty ? ["default"] : meta.routes).map { .string($0) })
             if !meta.requires.isEmpty { row["requires"] = .array(meta.requires.map { .string($0) }) }
             if let note = meta.fast { row["fast_note"] = .string(note) }
+            let bundle = ZhangduoScriptStore.schemaBundle(name: name, code: code)
+            if let parsed = ScriptSchemaCheck.parse(bundle.input) {
+                row["input_params"] = .array(ScriptSchemaCheck.propertyNames(parsed).map { .string($0) })
+                row["input_required"] = .array(ScriptSchemaCheck.requiredNames(parsed).map { .string($0) })
+            }
+            if bundle.output != nil { row["has_output_schema"] = .bool(true) }
             rows.append(.object(row))
         }
         let out: [String: JSONValue] = [
@@ -541,6 +601,35 @@ extension ActionHandler {
             return (nil, JSONRPCError(code: -32602, message:
                 "That script is \(code.utf8.count) bytes; the cap is 128KB.", data: nil))
         }
+        // 参数契约：可以给 JSON 对象，也可以给 JSON 文本。给了就先校验再落侧车——
+        // 一个解析不了的契约等于没有契约，当场拒比运行时静默放行好。
+        func schemaText(_ key: String) -> (String?, JSONRPCError?) {
+            guard let raw = p[key] else { return (nil, nil) }
+            var text: String?
+            if let s = raw.stringValue {
+                text = s
+            } else if let obj = raw.objectValue {
+                let plain = obj.mapValues { $0.toAny() }
+                if let blob = try? JSONSerialization.data(withJSONObject: plain, options: [.sortedKeys]) {
+                    text = String(decoding: blob, as: UTF8.self)
+                }
+            }
+            guard let t = text,
+                  !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (nil, JSONRPCError(code: -32602, message:
+                    "\(key) must be a JSON object or a JSON string", data: nil))
+            }
+            guard ScriptSchemaCheck.parse(t) != nil else {
+                return (nil, JSONRPCError(code: -32602, message:
+                    "\(key) is not a JSON object — a contract that does not parse cannot be enforced", data: nil))
+            }
+            return (t, nil)
+        }
+        let (inputSchemaText, inputSchemaErr) = schemaText("input_schema")
+        if let e = inputSchemaErr { return (nil, e) }
+        let (outputSchemaText, outputSchemaErr) = schemaText("output_schema")
+        if let e = outputSchemaErr { return (nil, e) }
+
         // 语法检查：在干净的 context 里求值。只查语法，不调 run()，所以脚本
         // 顶层的副作用不会在这里发生。
         if let probe = JSContext() {
@@ -581,6 +670,16 @@ extension ActionHandler {
             "path": .string(url.path),
         ]
         if let v = ZhangduoScriptStore.version(code) { out["version"] = .string(v) }
+        if inputSchemaText != nil || outputSchemaText != nil {
+            let ok = ZhangduoScriptStore.storeSchema(name, input: inputSchemaText, output: outputSchemaText)
+            out["schema_saved"] = .bool(ok)
+            if let parsed = ScriptSchemaCheck.parse(inputSchemaText) {
+                out["input_params"] = .array(ScriptSchemaCheck.propertyNames(parsed).map { .string($0) })
+            }
+            if let parsed = ScriptSchemaCheck.parse(outputSchemaText) {
+                out["output_required"] = .array(ScriptSchemaCheck.requiredNames(parsed).map { .string($0) })
+            }
+        }
         out["note"] = .string("Takes effect on the next script.run — no reinstall, no restart.")
         return (out, nil)
     }
@@ -604,6 +703,8 @@ extension ActionHandler {
         } catch {
             return (nil, .serverError("Could not delete \(url.path): \(error.localizedDescription)"))
         }
+        // 侧车跟着脚本走：脚本没了，契约留着只会变成孤儿文件。
+        ZhangduoScriptStore.storeSchema(name, input: nil, output: nil)
         iCTRLUITests.logBuffer.append("🗑️ script.delete \(name)")
         let fellBack = ZhangduoScriptStore.builtin[name] != nil
         return ([
@@ -662,13 +763,75 @@ extension ActionHandler {
         ], nil)
     }
 
+    /// script.schema —— 一个脚本的参数契约与输出声明。
+    ///
+    /// action 模型的重点不是「能声明 schema」，是「声明了就在执行前被校验」。
+    /// 这个方法给调用方两样东西：全部规矩，和一份能直接拿去跑的示例参数。
+    func scriptSchema(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let p = cmd.rawParams ?? [:]
+        let requested = p["name"]?.stringValue ?? cmd.text ?? ""
+        guard let name = ZhangduoScriptStore.sanitize(requested) else {
+            return (nil, JSONRPCError(code: -32602, message:
+                "script.schema needs name. script.list shows the names.", data: nil))
+        }
+        var code: String
+        var source = "local"
+        if let saved = try? String(contentsOf: ZhangduoScriptStore.path(name), encoding: .utf8) {
+            code = saved
+        } else if let built = ZhangduoScriptStore.builtin[name] {
+            code = built
+            source = "bundled"
+        } else {
+            return (nil, JSONRPCError(code: -32602, message:
+                "No script named '\(name)'. script.list shows what is saved and what ships built in", data: nil))
+        }
+
+        let m = ZhangduoScriptStore.meta(code)
+        let bundle = ZhangduoScriptStore.schemaBundle(name: name, code: code)
+        var out: [String: JSONValue] = [
+            "name": .string(name),
+            "source": .string(source),
+            "routes": .array((m.routes.isEmpty ? ["default"] : m.routes).map { .string($0) }),
+        ]
+        if let v = ZhangduoScriptStore.version(code) { out["version"] = .string(v) }
+        if let intent = m.intent { out["intent"] = .string(intent) }
+        if !m.requires.isEmpty { out["requires"] = .array(m.requires.map { .string($0) }) }
+
+        if let raw = bundle.input, let parsed = ScriptSchemaCheck.parse(raw) {
+            out["input_schema"] = .string(raw)
+            out["input_params"] = .array(ScriptSchemaCheck.propertyNames(parsed).map { .string($0) })
+            out["input_required"] = .array(ScriptSchemaCheck.requiredNames(parsed).map { .string($0) })
+            out["args_example"] = .object(ScriptSchemaCheck.exampleArgs(parsed))
+            out["enforced"] = .bool(true)
+        } else {
+            out["enforced"] = .bool(false)
+            out["input_note"] = .string(bundle.input == nil
+                ? "This script declares no input_schema, so script.run passes args through untouched."
+                : "input_schema does not parse as a JSON object, so it is reported but not enforced. Re-save it with script.save{name, input_schema}.")
+            if let raw = bundle.input { out["input_schema_raw"] = .string(raw) }
+        }
+
+        if let raw = bundle.output {
+            out["output_schema"] = .string(raw)
+            if let parsed = ScriptSchemaCheck.parse(raw) {
+                out["output_required"] = .array(ScriptSchemaCheck.requiredNames(parsed).map { .string($0) })
+            }
+        }
+        out["note"] = .string("enforced:true means script.run checks args against input_schema before the script starts and fills in declared defaults — a wrong argument is refused instead of passed through. zd.emit() collects events; zd.remaining_ms() reports the budget left.")
+        return (out, nil)
+    }
+
     func scriptRun(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         let t0 = Date().timeIntervalSinceReferenceDate
         let p = cmd.rawParams ?? [:]
         let inlineRaw = p["code"]?.stringValue ?? ""
         let inline = inlineRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         let requested = p["name"]?.stringValue ?? cmd.text ?? ""
-        let timeoutMs = min(max(p["timeout_ms"]?.doubleValue ?? 20_000, 500), 120_000)
+        // budget_ms 与 timeout_ms 同义（action 模型用前者，和 Runner 的 rpc budget 一个口径）。
+        // 两个都给时取更紧的那个：预算只能被收窄，不能被撑大。
+        let requestedBudget = [p["timeout_ms"]?.doubleValue, p["budget_ms"]?.doubleValue]
+            .compactMap { $0 }.min() ?? 20_000
+        let timeoutMs = min(max(requestedBudget, 500), 120_000)
         let maxCalls = min(max(p["max_calls"]?.intValue ?? 120, 1), 600)
 
         var code: String
@@ -720,6 +883,31 @@ extension ActionHandler {
                 + declaredRoutes.joined(separator: ", "), data: nil))
         }
 
+        // action 模型：声明了 input_schema 就在脚本启动前校验，并把声明的默认值填进去。
+        // 这是「参数不靠猜」唯一真正生效的地方——写在文档里没人看，拒一次就记住了。
+        let schemaBundle = ZhangduoScriptStore.schemaBundle(name: name, code: code)
+        let parsedInputSchema = schemaBundle.input.flatMap { ScriptSchemaCheck.parse($0) }
+        var contractArgs: [String: Any] = [:]
+        var defaultsApplied: [String] = []
+        if let schema = parsedInputSchema {
+            var given: [String: Any] = [:]
+            if let d = p["args"]?.toAny() as? [String: Any] {
+                given = d
+            } else if let scalar = p["args"]?.toAny() {
+                given["value"] = scalar
+            }
+            let outcome = ScriptSchemaCheck.coerce(given, schema: schema)
+            if !outcome.errors.isEmpty {
+                return (nil, JSONRPCError(code: -32602, message:
+                    "args do not match this script's input_schema: "
+                    + outcome.errors.joined(separator: "; ")
+                    + ". script.schema{name: " + name + "} returns the full contract and an example.",
+                    data: nil))
+            }
+            contractArgs = outcome.args
+            defaultsApplied = outcome.filled
+        }
+
         ZhangduoScriptStore.runs += 1
         let runNo = ZhangduoScriptStore.runs
 
@@ -738,6 +926,10 @@ extension ActionHandler {
         // 脚本可以在中途回头问调用方要参数，但只许问一次：问第二次就是设计问题
         // （该由调用方一次把 args 给全），而不是让脚本和调用方互相等。
         var askedForParams = false
+        // zd.emit() 攒起来的中间结果：一次 RPC 内累积，结束后整包返回。
+        // 不做逐条推送——RPC 是一问一答，硬做流式只是多一层假象。
+        var events: [JSONValue] = []
+        let budgetClock = Date().timeIntervalSinceReferenceDate
 
         let bridge: @convention(block) (String, JSValue) -> JSValue = { method, params in
             if method == "__request" {
@@ -755,6 +947,21 @@ extension ActionHandler {
                     .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 ctx.exception = JSValue(newErrorFromMessage: "__NEED_PARAMS__" + encoded, in: ctx)
                 return JSValue(undefinedIn: ctx) ?? JSValue()
+            }
+            if method == "__emit" {
+                // 中间结果不占调用预算：它不是对设备的操作，是脚本自己的旁白。
+                if events.count < 400 {
+                    if let any = params.toObject() {
+                        events.append(ZhangduoScriptStore.jsonValue(any))
+                    } else if let s = params.toString() {
+                        events.append(.string(s))
+                    }
+                }
+                return JSValue(undefinedIn: ctx) ?? JSValue()
+            }
+            if method == "__remaining" {
+                let spentMs = (Date().timeIntervalSinceReferenceDate - budgetClock) * 1000
+                return JSValue(double: max(0, timeoutMs - spentMs), in: ctx) ?? JSValue()
             }
             calls += 1
             lastMethod = method
@@ -823,6 +1030,9 @@ extension ActionHandler {
         }
         zd.log = __log;
         zd.request = function (what) { return __zd('__request', what); };
+        zd.emit = function (v) { return __zd('__emit', v); };
+        zd.remaining_ms = function () { return __zd('__remaining', null); };
+        zd.cancelled = function () { return __zd('__remaining', null) <= 0; };
         zd.route = "\(route)";
         """
         _ = ctx.evaluateScript(bootstrap)
@@ -849,11 +1059,17 @@ extension ActionHandler {
         }
 
         // route 落到 args 上：脚本里写 args.route 就能分支，不写就是默认那条。
-        var argsDict: [String: Any] = [:]
-        if let given = p["args"]?.toAny() as? [String: Any] {
-            argsDict = given
-        } else if let scalar = p["args"]?.toAny() {
-            argsDict["value"] = scalar
+        var argsDict: [String: Any]
+        if parsedInputSchema != nil {
+            // 契约已经填过默认值、校验过类型，直接用它的结果，不再拿原始 args。
+            argsDict = contractArgs
+        } else {
+            argsDict = [:]
+            if let given = p["args"]?.toAny() as? [String: Any] {
+                argsDict = given
+            } else if let scalar = p["args"]?.toAny() {
+                argsDict["value"] = scalar
+            }
         }
         argsDict["route"] = route
         let rawArgs: Any = argsDict
@@ -915,6 +1131,14 @@ extension ActionHandler {
             out["routes"] = .array(declaredRoutes.map { .string($0) })
         }
         if let intent = scriptMeta.intent { out["intent"] = .string(intent) }
+        if parsedInputSchema != nil { out["args_checked"] = .bool(true) }
+        if !defaultsApplied.isEmpty {
+            out["defaults_applied"] = .array(defaultsApplied.map { .string($0) })
+        }
+        if !events.isEmpty {
+            out["events"] = .array(events)
+            out["events_count"] = .int(events.count)
+        }
         if let note = scriptMeta.fast, route == "fast" { out["fast_note"] = .string(note) }
         if let r = result, !r.isUndefined {
             if let any = r.toObject() { out["result"] = ZhangduoScriptStore.jsonValue(any) }
