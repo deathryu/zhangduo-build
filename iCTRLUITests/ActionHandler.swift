@@ -3745,7 +3745,7 @@ class ActionHandler {
 
         guard let raw = cmd.autolockValue, !raw.isEmpty else {
             return (nil, JSONRPCError(code: -32602, message:
-                "set_autolock needs value=never|30s|1min|2min|3min|4min|5min (永不 / 30 秒 / 1 分钟 …", nil))
+                "set_autolock needs value=never|30s|1min|2min|3min|4min|5min (永不 / 30 秒 / 1 分钟 …", data: nil))
         }
         guard let wanted = Self.autolockTargetLabels(raw) else {
             return (nil, JSONRPCError(code: -32602, message:
