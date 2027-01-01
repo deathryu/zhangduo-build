@@ -204,7 +204,7 @@ extension ActionHandler {
         var out = UnlockVault.shared.status(locked: locked)
         if locked, let luma = averageLuma() {
             out["screen_luma"] = .double((luma * 100).rounded() / 100)
-            out["screen_black"] = .bool(luma < 0.06)
+            out["screen_black"] = .bool(luma < UnlockTuning.wakeLuma)
         }
         out["foreground"] = .string(ForegroundApp.currentBundleID() ?? "unknown")
         return (out, nil)
@@ -258,10 +258,10 @@ extension ActionHandler {
 
         iCTRLUITests.logBuffer.append("🔓 unlock stage: wake")
         // 1) 点亮屏幕。电源键是toggle——已经亮着再按会熄屏，所以先量亮度。
-        if let luma = averageLuma(), luma < 0.06 {
+        if let luma = averageLuma(), luma < UnlockTuning.wakeLuma {
             monitor.wakeScreen()
             trail.append("woke-screen")
-            Thread.sleep(forTimeInterval: 0.35)
+            Thread.sleep(forTimeInterval: UnlockTuning.wakeSettle)
         }
 
         // 2) 上滑到密码键盘。
@@ -275,20 +275,21 @@ extension ActionHandler {
         // 每读一个元素的 label/identifier/value 都是一次往返，SpringBoard 树又大，
         // 累计能把 6 秒预算撑到一分钟（真机实测 61 秒才收尾）。
         // snapshot 是一趟把树整个取回来，之后全在本地读，成本有上限。
+        iCTRLUITests.logBuffer.append("🔓 tune \(UnlockTuning.summary())")
         var pad = keypadSnapshot(springboard)
         iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count)")
         var swipes = 0
         // 快照本身也可能慢（SpringBoard 树大），所以上滑两轮之外再压一道时间闸：
         // 累计超过 4 秒就带着诊断返回，绝不让调用方等到超时后才收到结果。
-        while pad.points.isEmpty && swipes < 2 && Date().timeIntervalSince(startedAt) < 4.0 {
-            swipeUpOnLockScreen(springboard)
+        while pad.points.isEmpty && swipes < UnlockTuning.swipeMax && Date().timeIntervalSince(startedAt) < UnlockTuning.snapshotGate {
+            swipeUpOnLockScreen(springboard, attempt: swipes + 1)
             swipes += 1
             trail.append("swipe-up")
-            Thread.sleep(forTimeInterval: swipes == 1 ? 0.45 : 0.60)
-            if let luma = averageLuma(), luma < 0.06 {
+            Thread.sleep(forTimeInterval: UnlockTuning.swipeGap)
+            if let luma = averageLuma(), luma < UnlockTuning.wakeLuma {
                 monitor.wakeScreen()
                 trail.append("woke-screen-again")
-                Thread.sleep(forTimeInterval: 0.30)
+                Thread.sleep(forTimeInterval: UnlockTuning.wakeSettle)
             }
             pad = keypadSnapshot(springboard)
             iCTRLUITests.logBuffer.append("🔓 snapshot \(pad.ms)ms nodes=\(pad.nodes) keys=\(pad.points.count)")
@@ -312,7 +313,7 @@ extension ActionHandler {
         // 3) 按键。密码只在内存里过一遍，不进 trail、不进日志。
         iCTRLUITests.logBuffer.append("🔓 unlock stage: type")
         let usedBeforeTyping = Date().timeIntervalSince(startedAt)
-        if usedBeforeTyping > 4.6 {
+        if usedBeforeTyping > UnlockTuning.typeDeadline {
             if !monitor.refreshLockState() {
                 return (reply(true, true, "unlocked",
                     "Typing was skipped because finding the keypad used \(Int(usedBeforeTyping * 1000))ms, but by then the screen was already unlocked, by Face ID or by hand.",
@@ -339,10 +340,10 @@ extension ActionHandler {
         var tapped = 0
         var keyMode = "sequence"
         let keyPad = FastActionHandler(app: springboard)
-        if keyPad.tapSequence(keyPoints, gap: 0.08) {
+        if keyPad.tapSequence(keyPoints, gap: UnlockTuning.tapGap) {
             tapped = keyPoints.count
             // 合成连点没有回执：等一小会儿看锁屏有没有解除，没解除就当没送达。
-            if !waitFor(1.2, until: { !monitor.refreshLockState() }) {
+            if !waitFor(UnlockTuning.tapVerify, until: { !monitor.refreshLockState() }) {
                 keyMode = "coordinate"
                 tapPoints(keyPoints, on: springboard)
                 tapped = keyPoints.count
@@ -356,7 +357,7 @@ extension ActionHandler {
 
         // 4) 等锁屏解除。iOS 在最后一位就自动提交，这里只是等结果。
         iCTRLUITests.logBuffer.append("🔓 unlock stage: wait-unlock")
-        let unlocked = waitFor(2.5) { !monitor.refreshLockState() }
+        let unlocked = waitFor(UnlockTuning.unlockWait) { !monitor.refreshLockState() }
         if unlocked {
             vault.resetFailures()
             trail.append("unlocked")
@@ -408,7 +409,7 @@ extension ActionHandler {
         }
         // 失败时屏幕若是黑的，点亮一次：密码界面无人输入会被系统收起，
         // 屏幕跟着熄掉，下一次连「手机亮着」这个前提都不成立。
-        if let luma = averageLuma(), luma < 0.06 {
+        if let luma = averageLuma(), luma < UnlockTuning.wakeLuma {
             monitor.wakeScreen()
             trail.append("woke-screen-final")
         }
@@ -448,10 +449,31 @@ extension ActionHandler {
     }
 
     /// 锁屏界面从底部往上滑。用 SpringBoard 的归一化坐标，不依赖任何 App 的 viewport。
-    private func swipeUpOnLockScreen(_ springboard: XCUIApplication) {
-        let start = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
-        let end = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
-        start.press(forDuration: 0.05, thenDragTo: end)
+    private func swipeUpOnLockScreen(_ springboard: XCUIApplication, attempt: Int = 1) {
+        // 数值全部来自 UnlockTuning：老马 2027-01-01 定的口径——调参不重新出包，
+        // 改 UserDefaults（config.set 或主 App 的「解锁参数」页）后下一次调用即生效。
+        let fromY = UnlockTuning.swipeFromY
+        let lift = Swift.min(Swift.max(Double(attempt - 1), 0) * UnlockTuning.swipeRetryLift, 0.20)
+        let endY = Swift.max(0.02, UnlockTuning.swipeToY - lift)
+        let start = springboard.coordinate(withNormalizedOffset: CGVector(dx: UnlockTuning.swipeFromX, dy: fromY))
+        let end = springboard.coordinate(withNormalizedOffset: CGVector(dx: UnlockTuning.swipeToX, dy: endY))
+        // 1.0.47 是 `press(forDuration: 0.05, thenDragTo:)`：距离短、速度不受控，
+        // 真机上滑到一半就被判成回弹（老马实测「上划没到位，直接掉回去」）。
+        // 这里显式给速度档与末端停留，滑到位后按住一下再抬手。
+        start.press(forDuration: UnlockTuning.swipeHold,
+                    thenDragTo: end,
+                    withVelocity: Self.gestureVelocity(UnlockTuning.swipeVelocity),
+                    thenHoldForDuration: UnlockTuning.swipeHoldEnd)
+    }
+
+    /// 速度档位：0 慢、1 默认、2 快。
+    /// 用 XCUIGestureVelocity 的具名档位而不是自定义数值，避免踩到 init 的可用性差异。
+    private static func gestureVelocity(_ code: Int) -> XCUIGestureVelocity {
+        switch code {
+        case 1: return .default
+        case 2: return .fast
+        default: return .slow
+        }
     }
 
     /// 一次快照把锁屏页读成：数字键的屏幕坐标、节点数、屏上有字元素的摘要。

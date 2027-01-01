@@ -140,6 +140,12 @@ struct SettingsView: View {
                 } label: {
                     Label("脚本清单", systemImage: "scroll")
                 }
+                // 解锁流程的可调参数（1.0.48 起）：调参不出包，改完下一次 unlock_now 生效。
+                NavigationLink {
+                    UnlockTuningView()
+                } label: {
+                    Label("解锁参数", systemImage: "slider.horizontal.3")
+                }
             }
 
             loopbackSection

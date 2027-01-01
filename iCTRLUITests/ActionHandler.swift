@@ -4147,6 +4147,26 @@ class ActionHandler {
         // (LC vs a plain sideload) so logs and /whoami say which one answered.
         "quick_token": ConfigSpec(kind: "str", min: nil, max: nil, fallback: .string("")),
         "client_name": ConfigSpec(kind: "str", min: nil, max: nil, fallback: .string("")),
+        // 解锁流程的可调参数：2027-01-01 老马定「以后功能测试一律 App 内调参，
+        // 不要调一下就出一个新安装包」。取值范围与默认值必须和 UnlockTuning.swift
+        // 对齐——那边只负责读和夹取，这里才是唯一能把非法值拦下来的地方。
+        "unlock_swipe_from_x": ConfigSpec(kind: "double", min: 0, max: 1, fallback: .double(0.50)),
+        "unlock_swipe_from_y": ConfigSpec(kind: "double", min: 0, max: 1, fallback: .double(0.88)),
+        "unlock_swipe_to_x": ConfigSpec(kind: "double", min: 0, max: 1, fallback: .double(0.50)),
+        "unlock_swipe_to_y": ConfigSpec(kind: "double", min: 0, max: 1, fallback: .double(0.15)),
+        "unlock_swipe_hold_s": ConfigSpec(kind: "double", min: 0, max: 1.5, fallback: .double(0.12)),
+        "unlock_swipe_hold_end_s": ConfigSpec(kind: "double", min: 0, max: 1.5, fallback: .double(0.15)),
+        "unlock_swipe_velocity": ConfigSpec(kind: "int", min: 0, max: 2, fallback: .int(0)),
+        "unlock_swipe_retry_lift": ConfigSpec(kind: "double", min: 0, max: 0.30, fallback: .double(0.10)),
+        "unlock_swipe_gap_s": ConfigSpec(kind: "double", min: 0.05, max: 3, fallback: .double(0.50)),
+        "unlock_swipe_max": ConfigSpec(kind: "int", min: 0, max: 5, fallback: .int(3)),
+        "unlock_wake_settle_s": ConfigSpec(kind: "double", min: 0, max: 2, fallback: .double(0.35)),
+        "unlock_wake_luma": ConfigSpec(kind: "double", min: 0, max: 0.5, fallback: .double(0.06)),
+        "unlock_snapshot_gate_s": ConfigSpec(kind: "double", min: 1, max: 15, fallback: .double(4.0)),
+        "unlock_type_deadline_s": ConfigSpec(kind: "double", min: 1, max: 20, fallback: .double(4.6)),
+        "unlock_tap_gap_s": ConfigSpec(kind: "double", min: 0.02, max: 0.60, fallback: .double(0.08)),
+        "unlock_tap_verify_s": ConfigSpec(kind: "double", min: 0.2, max: 6, fallback: .double(1.2)),
+        "unlock_wait_s": ConfigSpec(kind: "double", min: 0.3, max: 10, fallback: .double(2.5)),
     ]
 
     private static let configKeyPrefix = "zhangduo.cfg."
