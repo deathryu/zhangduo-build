@@ -32,8 +32,6 @@ class JSONRPCServer {
 
     var onRPCRequest: ((String, [String: JSONValue]?, @escaping ([String: JSONValue]?, JSONRPCError?) -> Void) -> Void)?
 
-    /// 每来一条 HTTP 请求就响一下（含 /quick、/logs、/rpc），空闲自动退出靠它算「最后一次有人用我」。
-    var onRequest: (() -> Void)?
 
     /// Feeds `GET /scripts`: the App's Scripts page reads it over loopback.
     /// Kept as a closure like the logs hooks so iCTRLKit stays free of the script
@@ -373,7 +371,6 @@ class JSONRPCServer {
     // MARK: - Connection Handling
 
     private func handleConnection(_ connection: NWConnection) {
-        onRequest?()
         connections.append(connection)
 
         connection.stateUpdateHandler = { [weak self] state in

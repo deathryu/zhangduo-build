@@ -4049,7 +4049,6 @@ class ActionHandler {
         "home_confirm_delay_ms": ConfigSpec(kind: "int", min: 50, max: 2000, fallback: .int(250)),
         "ocr_fallback": ConfigSpec(kind: "bool", min: nil, max: nil, fallback: .bool(true)),
         "quiet": ConfigSpec(kind: "bool", min: nil, max: nil, fallback: .bool(false)),
-        "idle_exit_s": ConfigSpec(kind: "int", min: 0, max: 3600, fallback: .int(120)),
         // Strings: the ASCII passphrase GET /quick accepts for its one
         // side-effecting action, and a free-form label naming this install
         // (LC vs a plain sideload) so logs and /whoami say which one answered.
@@ -4097,9 +4096,6 @@ class ActionHandler {
     /// quiet 模式：只跳过「动作后的 settle 判定与判定用截帧」，不改动任何动作本身。
     private static func quietOn() -> Bool { cfgBool("quiet") == true }
 
-    /// 空闲自动退出：这么久没有请求就停掉 Runner（0 = 不退出）。
-    /// Runner 不在跑，「Automation Running」横条平时就不会挂在那儿。
-    static func idleExitSeconds() -> Int { cfgInt("idle_exit_s") ?? 0 }
 
     private static func badRequest(_ msg: String) -> JSONRPCError {
         JSONRPCError(code: -32602, message: msg, data: nil)

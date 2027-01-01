@@ -88,10 +88,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
     private var keepRunning = true
 
-    /// 最后一次收到请求的时刻。静默到点就停 Runner，让「Automation Running」横条平时不挂着。
-
-    private var lastActivityAt = Date()
-
 
 
     /// Reads the persisted remote-access preference. Absent key → false (local only).
@@ -896,8 +892,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
         keepRunning = true
 
-        lastActivityAt = Date()
-
         wireServerStateChange()
 
         observeNetworkChanges()
@@ -1003,8 +997,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         let safetyTimer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
 
             self?.handlePendingCallbackIfAny()
-
-            self?.enforceIdleExit()
 
         }
 
@@ -1959,37 +1951,9 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
 
 
-    /// 空闲到点就停：Runner 不跑，系统那条「Automation Running」横条平时就不会挂在那儿。
-
-    /// 阈值取 config 的 idle_exit_s（0 = 关），默认 120 秒；有请求进来就重新计时。
-
-    private func enforceIdleExit() {
-
-        let limit = ActionHandler.idleExitSeconds()
-
-        guard limit > 0, keepRunning else { return }
-
-        let idle = Date().timeIntervalSince(lastActivityAt)
-
-        guard idle >= Double(limit) else { return }
-
-        Self.logBuffer.append(String(format: "💤 idle %.0fs ≥ %ds — stopping the runner", idle, limit))
-
-        keepRunning = false
-
-    }
-
 
 
     private func wireServerStateChange() {
-
-        server?.onRequest = { [weak self] in
-
-            self?.lastActivityAt = Date()
-
-        }
-
-
 
         server?.onStateChange = { [weak self] running in
 
