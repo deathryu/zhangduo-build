@@ -41,7 +41,13 @@ def cstr(buf, at):
 
 def patch_slice(buf, base, want_sym, want_lib):
     """Retarget `want_sym` to the dylib whose name contains `want_lib`, in the
-    Mach-O slice starting at `base`. Returns how many symbols were changed."""
+    Mach-O slice starting at `base`.
+
+    Returns `(changed, seen, lib_ok)`. `seen` says the symbol is still imported
+    here; without it a zero `changed` cannot be told apart from "this toolchain
+    stopped referencing the symbol", which is a fine outcome rather than an
+    error. `lib_ok` says the shim is loaded at all — if it is not, that IS a
+    problem we must not paper over."""
     ncmds = struct.unpack_from("<I", buf, base + 16)[0]
     off = base + 32
     symoff = nsyms = stroff = None
@@ -64,9 +70,10 @@ def patch_slice(buf, base, want_sym, want_lib):
         off += cmdsize
 
     if target_ordinal is None or symoff is None:
-        return 0
+        return 0, False, target_ordinal is not None
 
     changed = 0
+    seen = False
     for i in range(nsyms):
         e = symoff + i * 16      # nlist_64: n_strx(4) n_type(1) n_sect(1) n_desc(2) n_value(8)
         n_strx, n_type, _n_sect, n_desc = struct.unpack_from("<IBBH", buf, e)
@@ -74,11 +81,12 @@ def patch_slice(buf, base, want_sym, want_lib):
             continue
         if cstr(buf, stroff + n_strx) != want_sym:
             continue
+        seen = True
         old = (n_desc >> 8) & 0xFF
         struct.pack_into("<H", buf, e + 6, (n_desc & 0x00FF) | (target_ordinal << 8))
         print(f"   {want_sym}: library ordinal {old} -> {target_ordinal}")
         changed += 1
-    return changed
+    return changed, seen, True
 
 
 def main():
@@ -98,14 +106,22 @@ def main():
         bases = [0]
 
     total = 0
+    imported = False
+    lib_ok = False
     for base in bases:
         if struct.unpack_from("<I", buf, base)[0] == MH_MAGIC_64:
-            total += patch_slice(buf, base, want_sym, want_lib)
+            changed, seen, found = patch_slice(buf, base, want_sym, want_lib)
+            total += changed
+            imported = imported or seen
+            lib_ok = lib_ok or found
 
     if not total:
-        print(f"🔴 '{want_sym}' not found as an undefined symbol, or no dylib matching "
-              f"'{want_lib}' is loaded", file=sys.stderr)
-        return 1
+        if imported or not lib_ok:
+            print(f"🔴 '{want_sym}' not found as an undefined symbol, or no dylib matching "
+                  f"'{want_lib}' is loaded", file=sys.stderr)
+            return 1
+        print(f"   ✅ '{want_sym}' is not imported by this binary; nothing to retarget")
+        return 0
 
     with open(path, "wb") as fh:
         fh.write(buf)

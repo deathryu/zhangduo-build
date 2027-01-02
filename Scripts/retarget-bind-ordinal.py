@@ -34,6 +34,11 @@ MH_MAGIC_64 = 0xFEEDFACF
 LC_DYLD_INFO = 0x22
 LC_DYLD_INFO_ONLY = 0x80000022
 LC_DYLD_CHAINED_FIXUPS = 0x80000034
+LC_SYMTAB = 0x02
+
+# nlist_64.n_type bits used to spot an undefined import.
+N_TYPE = 0x0E
+N_UNDF = 0x00
 
 BIND_OPCODE_MASK = 0xF0
 BIND_IMMEDIATE_MASK = 0x0F
@@ -185,6 +190,34 @@ def patch_chained_imports(buf, hdr, want_sym, new_ord):
     return patched
 
 
+def has_undef_symbol(buf, base, want_sym):
+    """True when this image still imports `want_sym` as an undefined symbol.
+
+    Why this exists: an empty result is only an error when there WAS something
+    to retarget. Toolchains move on, and a stub that no longer references the
+    class at all is a perfectly good outcome — nothing to patch, nothing to
+    report. Without this check "no bind record" cannot tell the two apart, so
+    it fails a build that is actually fine.
+    """
+    ncmds = struct.unpack_from("<I", buf, base + 16)[0]
+    off = base + 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", buf, off)
+        if cmd == LC_SYMTAB:
+            symoff, nsyms, stroff, _ = struct.unpack_from("<IIII", buf, off + 8)
+            for k in range(nsyms):
+                at = base + symoff + k * 16
+                strx, n_type = struct.unpack_from("<IB", buf, at)
+                if (n_type & N_TYPE) != N_UNDF or not strx:
+                    continue
+                s = base + stroff + strx
+                z = buf.index(b"\x00", s)
+                if buf[s:z].decode("utf-8", "replace") == want_sym:
+                    return True
+        off += cmdsize
+    return False
+
+
 def main():
     if len(sys.argv) != 4:
         print("usage: retarget-bind-ordinal.py <macho> <symbol> <new-ordinal>", file=sys.stderr)
@@ -201,9 +234,12 @@ def main():
         bases = [0]
 
     total = 0
+    imported = False
     for base in bases:
         if struct.unpack_from("<I", buf, base)[0] != MH_MAGIC_64:
             continue
+        if has_undef_symbol(buf, base, want_sym):
+            imported = True
         ncmds = struct.unpack_from("<I", buf, base + 16)[0]
         off = base + 32
         for _ in range(ncmds):
@@ -227,8 +263,11 @@ def main():
             off += cmdsize
 
     if not total:
-        print(f"🔴 no bind record for '{want_sym}' needed changing", file=sys.stderr)
-        return 1
+        if imported:
+            print(f"🔴 no bind record for '{want_sym}' needed changing", file=sys.stderr)
+            return 1
+        print(f"   ✅ '{want_sym}' is not imported by this binary; nothing to retarget")
+        return 0
 
     with open(path, "wb") as fh:
         fh.write(buf)
