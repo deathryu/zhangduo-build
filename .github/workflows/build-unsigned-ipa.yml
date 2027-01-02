@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build:
     name: Build unsigned IPAs
-    runs-on: macos-13
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - name: Checkout

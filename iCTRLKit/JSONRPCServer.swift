@@ -613,6 +613,21 @@ class JSONRPCServer {
         case ("GET", "/quick"):
             handleQuick(query: query, connection: connection)
 
+        // Notification inbox for Shortcuts / automation.
+        //
+        // A Shortcut fires while the phone is locked ("Allow Running When
+        // Locked"), so whatever it calls has to survive a locked device:
+        // nothing here touches the keychain or draws a view. A plain GET with
+        // query parameters, or a form-encoded POST, are the two shapes the
+        // Shortcuts "Get Contents of URL" action can actually produce.
+        case ("GET", "/notifp"), ("POST", "/notifp"):
+            handleNotifp(query: query,
+                         bodyText: Self.utf8Of(body),
+                         connection: connection)
+
+        case ("GET", "/notifp/pending"):
+            handleNotifpPending(query: query, connection: connection)
+
         case ("OPTIONS", _):
             sendHTTPResponse(connection: connection, status: 200, headers: corsHeaders(), body: "")
 
@@ -1526,6 +1541,149 @@ class JSONRPCServer {
     private func removeConnection(_ connection: NWConnection) {
         connections.removeAll { $0 === connection }
         nearbyConnections.remove(ObjectIdentifier(connection))
+    }
+
+    // MARK: - Notification inbox
+
+    /// Where the queue lives. Application Support survives app updates, which
+    /// is what an inbox wants; the file is a plain JSONL so an agent can read
+    /// it with any tool if HTTP is ever inconvenient.
+    private static var notifpDirectory: URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let dir = base.appendingPathComponent("iCTRL", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static var notifpQueueURL: URL {
+        notifpDirectory.appendingPathComponent("notifp_queue.jsonl")
+    }
+
+    private static let notifpLock = NSLock()
+
+    /// A phone inbox never needs more than this, and an unbounded append would
+    /// grow until the OS complains.
+    private static let notifpCapacity = 400
+
+    /// Same percent-decoding rules as /quick, so a value that survives one
+    /// endpoint survives the other.
+    private static func notifpParse(_ query: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            guard let rawKey = kv.first.map(String.init) else { continue }
+            let rawValue = kv.count > 1 ? String(kv[1]) : ""
+            let key = (rawKey.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? rawKey)
+                .lowercased()
+            let value = rawValue.replacingOccurrences(of: "+", with: " ")
+                .removingPercentEncoding ?? rawValue
+            if !key.isEmpty { out[key] = value }
+        }
+        return out
+    }
+
+    /// UTF-8 decode that never fails. A notification body can be truncated
+    /// mid-character; losing the whole record over that would be worse than
+    /// keeping replacement characters.
+    private static func utf8Of(_ d: Data?) -> String {
+        guard let d = d, !d.isEmpty else { return "" }
+        return String(decoding: d, as: UTF8.self)
+    }
+
+    /// Append one record and return the new total. Read-modify-write on
+    /// purpose: at a few hundred lines it is instant, and it keeps the
+    /// capacity trim in the same critical section as the append.
+    private static func notifpAppend(_ record: [String: Any]) -> Int {
+        notifpLock.lock()
+        defer { notifpLock.unlock() }
+        var rows: [String] = []
+        if let text = try? String(contentsOf: notifpQueueURL, encoding: .utf8) {
+            rows = text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        }
+        let payload = (try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])) ?? Data()
+        let line = Self.utf8Of(payload)
+        rows.append(line.isEmpty ? "{}" : line)
+        if rows.count > notifpCapacity {
+            rows = Array(rows.suffix(notifpCapacity))
+        }
+        try? (rows.joined(separator: "\n") + "\n")
+            .write(to: notifpQueueURL, atomically: true, encoding: .utf8)
+        return rows.count
+    }
+
+    /// Rows from `since` onward, plus the total so the caller can advance its
+    /// cursor without guessing.
+    private static func notifpRead(since: Int) -> (items: [String], total: Int) {
+        notifpLock.lock()
+        defer { notifpLock.unlock() }
+        guard let text = try? String(contentsOf: notifpQueueURL, encoding: .utf8) else {
+            return ([], 0)
+        }
+        let all = text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        let start = max(0, min(since, all.count))
+        return (Array(all[start...]), all.count)
+    }
+
+    /// Accept one notification from a Shortcut.
+    ///
+    /// A bare ping is deliberately still recorded — "something happened, come
+    /// look" is a valid signal even when the text did not survive the Shortcut,
+    /// and refusing it would hide exactly the case worth knowing about.
+    private func handleNotifp(query: String, bodyText: String, connection: NWConnection) {
+        guard isLoopback(connection) else {
+            sendQuickJSON(connection, status: 403, body: [
+                "ok": false,
+                "error": ["code": "not_loopback",
+                          "message": "notifp is reachable from this device only (127.0.0.1)."],
+            ])
+            return
+        }
+
+        var q = Self.notifpParse(query)
+        if !bodyText.isEmpty {
+            let fromBody = Self.notifpParse(bodyText)
+            for (k, v) in fromBody where q[k] == nil { q[k] = v }
+        }
+
+        let title = (q["t"] ?? q["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let content = (q["b"] ?? q["body"] ?? q["text"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = (q["from"] ?? q["source"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let record: [String: Any] = [
+            "ts": Int(Date().timeIntervalSince1970),
+            "title": title,
+            "body": content,
+            "source": source,
+        ]
+        let total = Self.notifpAppend(record)
+        log("→ notifp queued (title \(title.count), body \(content.count), total \(total))")
+        sendQuickJSON(connection, status: 200, body: [
+            "ok": true, "queued": true, "total": total,
+        ])
+    }
+
+    /// Hand the agent everything it has not seen yet.
+    private func handleNotifpPending(query: String, connection: NWConnection) {
+        guard isLoopback(connection) else {
+            sendQuickJSON(connection, status: 403, body: [
+                "ok": false,
+                "error": ["code": "not_loopback",
+                          "message": "notifp is reachable from this device only (127.0.0.1)."],
+            ])
+            return
+        }
+        let q = Self.notifpParse(query)
+        let since = Int(q["since"] ?? "0") ?? 0
+        let result = Self.notifpRead(since: since)
+        sendQuickJSON(connection, status: 200, body: [
+            "ok": true,
+            "since": since,
+            "count": result.items.count,
+            "total": result.total,
+            "items": result.items,
+        ])
     }
 
     deinit {
